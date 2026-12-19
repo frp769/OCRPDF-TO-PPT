@@ -2,6 +2,7 @@
 .agents/
 .codex/
 .venv/
+.runtime/
 .venv-*/
 .idea/
 .vscode/

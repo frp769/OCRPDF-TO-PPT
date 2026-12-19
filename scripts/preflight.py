@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib.util
+import platform
+import sys
 
 
 REQUIRED_MODULES = {
@@ -19,6 +21,10 @@ REQUIRED_MODULES = {
 
 
 def main() -> None:
+    if sys.version_info[:2] != (3, 13) or platform.architecture()[0] != "64bit":
+        raise SystemExit(
+            f"Wrong bundled Python: expected 3.13 x64, got {sys.version.split()[0]} {platform.architecture()[0]}"
+        )
     missing = [
         package
         for package, module in REQUIRED_MODULES.items()

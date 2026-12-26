@@ -223,6 +223,38 @@ class StyleTests(unittest.TestCase):
         self.assertAlmostEqual(boxes[1]["font_size"], 27.75)
         self.assertNotIn("font_family", boxes[2])
 
+    def test_pdf_text_opacity_survives_editing_and_export(self):
+        path = self.root / "transparent.pdf"
+        with fitz.open() as doc:
+            page = doc.new_page(width=400, height=250)
+            page.insert_text((30, 70), "Blue", fontsize=42, color=(0, 0, 1), fill_opacity=.4)
+            page.insert_text((30, 155), "Other", fontsize=30)
+            doc.save(path)
+        w = self.window()
+        w._import_pdf_paths([str(path)])
+        w.btn_native.click()
+        w.list_thumb.setCurrentRow(2)
+        left, right = sorted((i for i in w.scene.items() if isinstance(i, main.CanvasTextBox)),
+                             key=lambda i: i.model_index)
+        w.on_item_clicked(left)
+        self.assertEqual(left.txt.defaultTextColor().alpha(), 102)
+        self.assertIn("40%", w.style_source.text())
+        w.activate_format_brush()
+        w.on_item_clicked(right)
+        self.assertEqual(right.txt.defaultTextColor().alpha(), 102)
+        with patch.object(main.QColorDialog, "getColor", return_value=QColor(50, 110, 0)):
+            w.btn_text_color.click()
+        self.assertEqual(right.txt.defaultTextColor().alpha(), 255)
+        w.restore_type.click()
+        self.assertEqual(right.txt.defaultTextColor().alpha(), 255)
+        self.assertTrue(w._export_ppt_to_path(str(self.dst)))
+        first, second = list(Presentation(self.dst).slides[2].shapes)[1:]
+        self.assertEqual(first._element.xpath(".//a:srgbClr/a:alpha/@val"), ["40000"])
+        self.assertFalse(second._element.xpath(".//a:srgbClr/a:alpha"))
+        ocr = [{"rect": left.model["rect"], "text": "Blue"}]
+        match_pdf_styles(ocr, [left.model])
+        self.assertEqual(ocr[0]["text_alpha"], 102)
+
     def test_restore_style_keeps_text_and_is_undoable(self):
         w = self.window()
         w.btn_native.click()

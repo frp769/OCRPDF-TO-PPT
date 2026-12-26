@@ -613,7 +613,7 @@ def quantize_text_color_basic(rgb):
 
 _SOURCE_TYPE_FIELDS = ("font_family", "font_size", "bold", "italic", "text_color",
                        "text_color_auto", "text_color_manual", "text_color_raw",
-                       "style_source", "ink_inset")
+                       "style_source", "ink_inset", "text_alpha")
 
 
 def _remember_source_type(box):
@@ -2788,7 +2788,9 @@ class CanvasTextBox(QGraphicsItemGroup):
         tc = self.model.get("text_color", [0, 0, 0])
         if isinstance(tc, (list, tuple)) and len(tc) == 3:
             try:
-                self.txt.setDefaultTextColor(QColor(int(tc[0]), int(tc[1]), int(tc[2])))
+                alpha = self.model.get("text_alpha")
+                self.txt.setDefaultTextColor(QColor(int(tc[0]), int(tc[1]), int(tc[2]),
+                                                    255 if alpha is None else int(alpha)))
             except Exception:
                 self.txt.setDefaultTextColor(Qt.black)
         else:
@@ -5815,7 +5817,7 @@ class PPTCloneApp(QMainWindow):
             return
         self._format_brush_style = {
             "type": {k: copy.deepcopy(self.selected_box.model.get(k)) for k in (
-                "font_family", "font_size", "text_color", "bold", "italic", "align", "bg_alpha")},
+                "font_family", "font_size", "text_color", "text_alpha", "bold", "italic", "align", "bg_alpha")},
             "use_custom_bg": bool(self.selected_box.use_custom_bg),
             "bg_color": (
                 [int(self.selected_box.custom_bg_color.red()), int(self.selected_box.custom_bg_color.green()), int(self.selected_box.custom_bg_color.blue())]
@@ -6365,6 +6367,10 @@ class PPTCloneApp(QMainWindow):
             from PySide6.QtGui import QFontInfo
             if not QFontInfo(QFont(family)).exactMatch() and QFontInfo(QFont(family)).family().casefold() != family.casefold():
                 label += self._t("（系统字体替代）", " (substituted)")
+        alpha = box.get("text_alpha")
+        if alpha is not None and alpha < 255:
+            percent = round(alpha * 100 / 255)
+            label += self._t(f"  ·  不透明度 {percent}%", f"  ·  {percent}% opacity")
         self.style_source.setText(f"{label}  ·  {family}")
         self.style_source.setToolTip(family)
 
@@ -6403,6 +6409,7 @@ class PPTCloneApp(QMainWindow):
         if color.isValid():
             self.push_undo_current_slide()
             m["text_color"] = [color.red(), color.green(), color.blue()]
+            m["text_alpha"] = 255
             m["text_color_auto"] = False
             m["text_color_manual"] = True
             m["style_source"] = "custom"
@@ -6483,7 +6490,7 @@ class PPTCloneApp(QMainWindow):
         self.push_undo_current_slide()
         keys = [
             "use_custom_bg", "bg_color", "bg_alpha",
-            "font_family", "font_size", "bold", "italic", "align", "text_color",
+            "font_family", "font_size", "bold", "italic", "align", "text_color", "text_alpha",
         ]
         boxes = self.box_data.get(self.current_img, [])
         for b in boxes:

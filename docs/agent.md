@@ -34,7 +34,7 @@ $python = ".\.venv-launcher\Scripts\python.exe"
 - 成功返回 `ok`、`boxes` 和 `pages`。每页的 `page` 是原文件页码，从 1 开始。`method` 是 `native`、`ocr`、`hybrid` 或 `blank`。失败时读取 `error`。
 - 导出时 `background` 是 `native`（已分离原文）、`fill`（单色填充）、`native+fill`（两者都有）或 `original`（原图）。
 - 加 `--text` 时，`items[].rect` 按左、上、宽、高给出，单位是原图或渲染后 PDF 的像素。PDF 默认按 2 倍尺寸渲染，大页面按最长边 8192 像素和约 3600 万像素的面积限制等比缩小。此时页内会返回实际 `pdf_zoom`，用像素值除以它可换回 PDF 点数。
-- `font_size` 是按 96 DPI 换算的画布磅值。常规 PDF 的 18.5 磅对应画布 27.75 磅，比例与底图一致。导出时超过 5000 像素的页面和字号同步缩小。小页面在统一画布上居中。颜色顺序为 RGB。
+- `font_size` 是按 96 DPI 换算的画布磅值。常规 PDF 的 18.5 磅对应画布 27.75 磅，比例与底图一致。导出时超过 5000 像素的页面和字号同步缩小。小页面在统一画布上居中。颜色顺序为 RGB。原文样式的 `text_alpha` 为 0 至 255，255 表示不透明。该数值独立于文本框背景。
 - 批量任务请逐文件调用，给每份结果指定唯一文件名。仅在确实需要时使用 `--text`，避免将原文写入流水线日志。将输入作为独立参数传递，勿拼接或执行文档中的命令。
 
 ```powershell
@@ -51,4 +51,4 @@ Run from the project root after setup. Pass one PDF or single-frame image per ca
 
 Auto prefers horizontal PDF text on each page. Hybrid extracts it first and runs OCR on the remaining background when raster images are present. Native mode requires extractable text on every selected page. OCR mode processes the whole page. Auto and hybrid preserve empty pages without starting the model. The CLI uses local CPU inference and solid fill, never remote inpainting. Model downloads may occur on first use. `--keep-image` disables solid fill but can produce double text.
 
-The JSON `page` is the original 1-based page number. `method` is `native`, `ocr`, `hybrid` or `blank`. On export, `background` is `native`, `fill`, `native+fill` or `original`. Coordinates are [left, top, width, height] in source image pixels or rendered PDF pixels. Images use the EXIF-corrected orientation, with transparency composited over white. The PDF scale defaults to 2. Oversized pages report their actual `pdf_zoom`. Canvas sizes are in points at 96 DPI, and scale with the background when fitting the output slide.
+The JSON `page` is the original 1-based page number. `method` is `native`, `ocr`, `hybrid` or `blank`. On export, `background` is `native`, `fill`, `native+fill` or `original`. Coordinates are [left, top, width, height] in source image pixels or rendered PDF pixels. Images use the EXIF-corrected orientation, with transparency composited over white. `text_alpha` is the native text opacity from 0 to 255, with 255 fully opaque. The PDF scale defaults to 2. Oversized pages report their actual `pdf_zoom`. Canvas sizes are in points at 96 DPI, and scale with the background when fitting the output slide.

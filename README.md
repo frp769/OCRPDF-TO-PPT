@@ -16,7 +16,7 @@ Turn PDFs, scans and screenshots into editable PowerPoint slides. Use the Window
 | Image or scan | Run OCR for a page or region, proofread, then clean | Font matching uses installed faces. Review small text, shadows and textured areas |
 | PDF with a native heading and a screenshot on the same page | Use `--mode hybrid` in the CLI | Extracts the heading first and runs OCR on the remaining image. Default `auto` only extracts native text here |
 
-Select a box to adjust fractional point size, RGB, bold or italic. Use the format brush to copy a style. **Restore style** recovers the extracted typeface, size and color while keeping text edits and placement. The status bar shows the box count and the backgrounds used for preview and export. Switching the preview back to the original leaves the cleaned export intact.
+Select a box to adjust fractional point size, RGB, bold or italic. Use the format brush to copy a style. Semi-transparent PDF text shows its opacity. Choosing a new color sets it to fully opaque. **Restore style** recovers the extracted typeface, size, color and opacity while keeping text edits and placement. The status bar shows the box count and the backgrounds used for preview and export. Switching the preview back to the original leaves the cleaned export intact.
 
 ## A real conversion
 

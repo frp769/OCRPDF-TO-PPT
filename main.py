@@ -29,7 +29,8 @@ import cv2
 import numpy as np
 from editor import WORKSPACE_STYLE, start_page
 from style_match import fit_points, infer_raster_style, match_pdf_styles, pdf_boxes, pdf_zoom, native_background
-from image_utils import build_asset_path, imread_any, imwrite_any, ocr_image_size
+from image_utils import (build_asset_path, imread_any, imwrite_any, needs_image_copy,
+                         ocr_image_size, slide_rgb)
 from persistence import atomic_write_json, load_json_with_backup
 
 logger = logging.getLogger(__name__)
@@ -168,7 +169,7 @@ def parse_inpaint_api_urls(value):
     return out
 
 
-IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"}
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
 PDF_EXTENSIONS = {".pdf"}
 
 
@@ -4939,20 +4940,49 @@ class PPTCloneApp(QMainWindow):
             None,
             self._t("导入图片", "Import Images"),
             "",
-            "Images (*.jpg *.jpeg *.png *.bmp *.tif *.tiff)",
+            "Images (*.jpg *.jpeg *.png *.bmp *.tif *.tiff *.webp)",
         )
         if not paths:
             return
         self._import_image_paths(paths)
 
+    def _prepare_image_asset(self, path):
+        """Use session copies only for incompatible images and repeat imports."""
+        from PIL import Image, UnidentifiedImageError
+        from uuid import uuid4
+
+        path = os.fspath(path)
+        try:
+            with Image.open(path) as img:
+                if needs_image_copy(img):
+                    target = os.path.join(self.slide_assets_dir, f"image_{uuid4().hex}.png")
+                    with slide_rgb(img) as rgb:
+                        rgb.save(target, format="PNG")
+                    return target
+        except UnidentifiedImageError:
+            # Qt can read some additional formats. Let its normal check decide.
+            pass
+        if not QImageReader(path).canRead():
+            raise ValueError("Cannot read image")
+        if path in self.images or path in self.inpaint_variants or path in self.roi_by_image:
+            target = os.path.join(self.slide_assets_dir, f"image_{uuid4().hex}{os.path.splitext(path)[1]}")
+            shutil.copyfile(path, target)
+            return target
+        return path
+
     def _import_image_paths(self, paths):
+        from PIL import Image
+
         imported = 0
         skipped = []
         for path in paths or []:
-            if not os.path.isfile(path) or not QImageReader(path).canRead():
+            try:
+                asset = self._prepare_image_asset(path)
+            except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+                logger.warning("Image import failed: %s", exc)
                 skipped.append(path)
                 continue
-            self._add_image_item(path)
+            self._add_image_item(asset)
             imported += 1
         self.update_status()
         if skipped:
@@ -5667,9 +5697,8 @@ class PPTCloneApp(QMainWindow):
                     if ext in (".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff"):
                         paths.append(p)
                 if paths:
-                    for p in paths:
-                        self._add_image_item(p)
-                    self.update_status()
+                    if not self._import_image_paths(paths):
+                        return False
                     self.list_thumb.setCurrentRow(len(self.images) - 1)
                     return True
         except Exception:
@@ -5695,8 +5724,8 @@ class PPTCloneApp(QMainWindow):
 
         # Save into project temp assets so it behaves like imported images (and gets cleaned up on exit).
         try:
-            import time
-            stamp = int(time.time())
+            from uuid import uuid4
+            stamp = uuid4().hex
             out_path = build_asset_path(
                 self.slide_assets_dir,
                 "clipboard",
@@ -5723,8 +5752,8 @@ class PPTCloneApp(QMainWindow):
             )
             return False
 
-        self._add_image_item(out_path)
-        self.update_status()
+        if not self._import_image_paths([out_path]):
+            return False
         self.list_thumb.setCurrentRow(len(self.images) - 1)
         return True
 

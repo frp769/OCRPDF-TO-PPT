@@ -12,7 +12,7 @@ import tempfile
 import fitz
 from PIL import Image
 
-from image_utils import ocr_image_size
+from image_utils import ocr_image_size, slide_rgb
 from ppt_export import PPTExporter
 from style_match import pdf_boxes, pdf_zoom, match_pdf_styles, fit_points, infer_raster_style, native_background
 
@@ -116,7 +116,11 @@ def convert(source, mode="auto", *, output=None, clean=True, include_text=False,
                 if getattr(image, "n_frames", 1) != 1:
                     raise ValueError("Multi-frame images are not supported. Convert to PDF or split first.")
                 indices = _page_indices(pages, 1)
-                sizes = [image.size]
+                with slide_rgb(image) as raster:
+                    sizes = [raster.size]
+                    buffer = io.BytesIO()
+                    raster.save(buffer, format="PNG")
+                    data = buffer.getvalue()
         if not sizes:
             raise ValueError("No pages")
         if output is not None:
@@ -135,19 +139,14 @@ def convert(source, mode="auto", *, output=None, clean=True, include_text=False,
             use_ocr = mode == "ocr" or mixed or (not spans and not blank and mode != "native")
             if mode == "native" and not spans:
                 raise ValueError(f"Page {index + 1} has no supported text. Use auto or ocr.")
-            if output is not None or use_ocr:
-                if is_pdf:
-                    if spans and (not use_ocr or mixed):
-                        data = native_background(page, spans, zoom)
-                    else:
-                        pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
-                        data = pix.tobytes("png")
-                        size = (pix.width, pix.height)
+            if is_pdf and (output is not None or use_ocr):
+                if spans and (not use_ocr or mixed):
+                    data = native_background(page, spans, zoom)
                 else:
-                    with Image.open(source) as image:
-                        buffer = io.BytesIO()
-                        image.convert("RGB").save(buffer, format="PNG")
-                        data = buffer.getvalue()
+                    pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+                    data = pix.tobytes("png")
+                    size = (pix.width, pix.height)
+                    del pix
             boxes = spans
             if use_ocr:
                 with tempfile.TemporaryDirectory(prefix="powerocr-") as folder:

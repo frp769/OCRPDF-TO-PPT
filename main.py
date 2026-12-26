@@ -226,7 +226,8 @@ except ImportError:
 
         def __init__(self, **kwargs): pass
         def add_image_with_text_boxes(self, *args): pass
-        def save(self, path): return True
+        def save(self, path):
+            raise RuntimeError(_t_global("请先修复 PowerPoint 导出依赖。", "Repair the PowerPoint export dependencies first."))
 
 OCREngine = None  # 延迟 import（见 ensure_ocr_engine）
 
@@ -1009,6 +1010,24 @@ def _extract_color_otsu(crop):
 
 # ==================== 核心组件封装 ====================
 
+def _map_ocr_boxes(results, *, dx=0, dy=0, sx=1.0, sy=1.0):
+    """Keep editable rectangles and cleaning polygons in the same coordinate space."""
+    for box in results:
+        if not isinstance(box, dict):
+            continue
+        rect = box.get("rect")
+        if isinstance(rect, (list, tuple)) and len(rect) == 4:
+            x, y, w, h = rect
+            box["rect"] = [int(x * sx) + dx, int(y * sy) + dy,
+                           max(1, int(w * sx)), max(1, int(h * sy))]
+        if box.get("bbox") is not None:
+            try:
+                box["bbox"] = [[int(x * sx) + dx, int(y * sy) + dy] for x, y in box["bbox"]]
+            except (TypeError, ValueError, OverflowError):
+                # The cleaning code falls back to the mapped rectangle.
+                box.pop("bbox", None)
+
+
 class OCRThread(QThread):
     """OCR识别线程"""
     # (image_path, results, roi_used_or_none)；roi 用于“仅更新选区内框”合并逻辑
@@ -1046,93 +1065,46 @@ class OCRThread(QThread):
                 break
 
             scaled_path = self.scaled_images.get(img_path, img_path) or img_path
-            roi_orig = self._parse_roi((self.roi_by_image or {}).get(img_path))
-
-            # 如果设置了 ROI，就只识别选区（在缩放图上裁剪，结果坐标仍在“缩放图坐标系”里，主线程再还原到原图）。
-            if roi_orig:
-                orig_w = orig_h = None
-                try:
-                    with Image.open(img_path) as _im:
-                        orig_w, orig_h = _im.size
-                except Exception:
-                    orig_w = orig_h = None
-
-                try:
-                    x, y, w, h = [int(v) for v in roi_orig]
-                except Exception:
-                    x = y = w = h = None
-
-                if orig_w and orig_h and x is not None:
-                    # Clamp ROI to original bounds.
-                    x = max(0, min(x, orig_w - 1))
-                    y = max(0, min(y, orig_h - 1))
-                    w = max(1, min(w, orig_w - x))
-                    h = max(1, min(h, orig_h - y))
-                    roi_orig = [x, y, w, h]
-
-                try:
-                    img = _imread_any(scaled_path)
-                    if img is None:
-                        img = _imread_any(img_path)
-                        scaled_path = img_path
-                    if img is not None and x is not None:
-                        Hs, Ws = img.shape[:2]
-                        xs, ys, ws, hs = x, y, w, h
-                        if scaled_path != img_path and orig_w and orig_h:
-                            # Map ROI from original coords -> scaled coords.
-                            sx = float(Ws) / max(1.0, float(orig_w))
-                            sy = float(Hs) / max(1.0, float(orig_h))
-                            xs = int(round(float(x) * sx))
-                            ys = int(round(float(y) * sy))
-                            ws = int(round(float(w) * sx))
-                            hs = int(round(float(h) * sy))
-
-                        xs = max(0, min(int(xs), Ws - 1))
-                        ys = max(0, min(int(ys), Hs - 1))
-                        ws = max(1, min(int(ws), Ws - xs))
-                        hs = max(1, min(int(hs), Hs - ys))
-
-                        # Too small -> fallback to full image OCR (avoid accidental tiny drags).
-                        if ws >= 5 and hs >= 5:
-                            crop = img[ys : ys + hs, xs : xs + ws]
-                            out_dir = str(self.roi_temp_dir or tempfile.gettempdir())
-                            try:
-                                os.makedirs(out_dir, exist_ok=True)
-                            except Exception:
-                                pass
-                            ts = int(time.time() * 1000)
-                            crop_path = build_asset_path(
-                                out_dir,
-                                "roi_ocr",
-                                img_path,
-                                suffix=f"{ts}_{xs}_{ys}_{ws}x{hs}",
-                                ext=".png",
-                            )
-                            if not _imwrite_any(crop_path, crop):
-                                raise RuntimeError(_t_global("无法写入 ROI 临时图片", "Failed to write ROI temp image"))
-
-                            results = self.ocr_engine.recognize(crop_path) or []
-                            # Offset rects back to (scaled) full-image coordinates.
-                            for r in results:
-                                if not isinstance(r, dict):
-                                    continue
-                                rect = r.get("rect")
-                                if isinstance(rect, (list, tuple)) and len(rect) == 4:
-                                    try:
-                                        rx, ry, rw, rh = [int(v) for v in rect]
-                                        r["rect"] = [rx + xs, ry + ys, rw, rh]
-                                    except Exception:
-                                        pass
-
-                            self.finished.emit(img_path, results, roi_orig)
-                            self.progress.emit(i + 1, len(self.images))
-                            continue
-                except Exception:
-                    # Fall back to full-image OCR below.
-                    pass
+            roi = self.roi_by_image.get(img_path)
+            roi_orig = self._parse_roi(roi)
 
             try:
-                results = self.ocr_engine.recognize(scaled_path)
+                if roi is not None and roi_orig is None:
+                    raise ValueError(_t_global("选区无效", "Invalid ROI"))
+                if roi_orig:
+                    # A failed crop must never silently replace edits on the whole page.
+                    img = _imread_any(scaled_path)
+                    if img is None:
+                        raise RuntimeError(_t_global("无法读取图片", "Failed to read image"))
+                    hs, ws = img.shape[:2]
+                    orig_w, orig_h = ws, hs
+                    if scaled_path != img_path:
+                        with Image.open(img_path) as source:
+                            orig_w, orig_h = source.size
+
+                    x, y, w, h = roi_orig
+                    x = max(0, min(x, orig_w - 1))
+                    y = max(0, min(y, orig_h - 1))
+                    w = min(w, orig_w - x)
+                    h = min(h, orig_h - y)
+                    roi_orig = [x, y, w, h]
+                    sx, sy = ws / orig_w, hs / orig_h
+                    left, top = round(x * sx), round(y * sy)
+                    right, bottom = round((x + w) * sx), round((y + h) * sy)
+                    if right - left < 5 or bottom - top < 5:
+                        raise ValueError(_t_global("请扩大识别选区", "Select a larger OCR region"))
+
+                    crop_path = build_asset_path(
+                        self.roi_temp_dir or tempfile.gettempdir(), "roi_ocr", img_path,
+                        suffix=f"{time.time_ns()}_{left}_{top}", ext=".png",
+                    )
+                    if not _imwrite_any(crop_path, img[top:bottom, left:right]):
+                        raise RuntimeError(_t_global("无法写入 ROI 临时图片", "Failed to write ROI temp image"))
+                    del img
+                    results = self.ocr_engine.recognize(crop_path) or []
+                    _map_ocr_boxes(results, dx=left, dy=top)
+                else:
+                    results = self.ocr_engine.recognize(scaled_path)
             except Exception as e:
                 # Avoid "Error calling Python override of QThread::run()" and let the UI show the error.
                 try:
@@ -1140,7 +1112,7 @@ class OCRThread(QThread):
                 except Exception:
                     pass
                 break
-            self.finished.emit(img_path, results, None)
+            self.finished.emit(img_path, results, roi_orig)
             self.progress.emit(i + 1, len(self.images))
         self.all_done.emit()
 
@@ -1189,18 +1161,7 @@ class OCRRoiThread(QThread):
                 raise RuntimeError(_t_global("无法写入 ROI 临时图片", "Failed to write ROI temp image"))
 
             results = self.ocr_engine.recognize(out_path) or []
-            # Offset rects back to original coordinates
-            for r in results:
-                if not isinstance(r, dict):
-                    continue
-                rect = r.get("rect")
-                if isinstance(rect, (list, tuple)) and len(rect) == 4:
-                    try:
-                        rx, ry, rw, rh = [int(v) for v in rect]
-                        r["rect"] = [rx + x, ry + y, rw, rh]
-                    except Exception:
-                        pass
-
+            _map_ocr_boxes(results, dx=x, dy=y)
             self.finished.emit(self.image_path, results)
         except Exception as e:
             self.error.emit(str(e))
@@ -3046,6 +3007,7 @@ class PPTCloneApp(QMainWindow):
         # 预览生成的临时 PPT：path -> create_ts；定时清理“足够旧且未被占用”的文件
         self._temp_preview_ppts = {}
         self.scaled_images = {}  # 存储缩放后的图片路径
+        self._ocr_scales = {}
         self.temp_dir = None     # 临时目录（缩放图片）
         # 运行期缓存目录（缩放图片/临时图层/PDF渲染/去字输出等）：默认放到项目目录，避免跑到 C 盘 Temp。
         # 注意：OCR 模型缓存（official_models）不是这里，它由 PADDLE_PDX_CACHE_HOME 控制，默认也在项目目录 model/ 下。
@@ -4877,6 +4839,7 @@ class PPTCloneApp(QMainWindow):
         except Exception:
             self.temp_dir = tempfile.mkdtemp(prefix="ocr_scaled_")
         self.scaled_images = {}
+        self._ocr_scales = {}
 
         for original_path in images:
             try:
@@ -4910,6 +4873,7 @@ class PPTCloneApp(QMainWindow):
                     raise RuntimeError("无法写入缩放后的临时图片")
 
                 self.scaled_images[original_path] = scaled_path
+                self._ocr_scales[original_path] = (w / new_w, h / new_h)
 
             except Exception as e:
                 logger.warning(f"缩放图片失败 {original_path}: {e}")
@@ -5657,44 +5621,12 @@ class PPTCloneApp(QMainWindow):
     def on_ocr_result(self, image_path, results, roi_used=None):
         """处理OCR识别结果"""
         results = results or []
-        # 计算缩放比例，将坐标还原到原图尺寸
-        scaled_path = self.scaled_images.get(image_path, image_path)
+        # Use actual resize dimensions (including integer rounding). Decode only for color.
+        if results and image_path in self._ocr_scales:
+            sx, sy = self._ocr_scales[image_path]
+            _map_ocr_boxes(results, sx=sx, sy=sy)
 
-        if scaled_path != image_path:
-            # 读取原图和缩放图的尺寸
-            original_img = _imread_any(image_path)
-            scaled_img = _imread_any(scaled_path)
-
-            if original_img is not None and scaled_img is not None:
-                orig_h, orig_w = original_img.shape[:2]
-                scaled_h, scaled_w = scaled_img.shape[:2]
-
-                # 计算缩放比例（防止除零）
-                scale_x = orig_w / max(1, scaled_w)
-                scale_y = orig_h / max(1, scaled_h)
-
-                # 还原坐标
-                for result in results:
-                    if 'rect' in result:
-                        rect = result['rect']
-                        # 确保rect是元组或列表
-                        if isinstance(rect, (tuple, list)) and len(rect) == 4:
-                            x, y, w, h = rect
-                            result['rect'] = [
-                                int(x * scale_x),
-                                int(y * scale_y),
-                                int(w * scale_x),
-                                int(h * scale_y)
-                            ]
-
-        # 初始化每个文本框的可编辑字段（用于后续：移动/改字/自定义背景色/删除）
-        # 读取原图用于提取文字颜色（用更稳的读取方式，兼容 Windows 非 ASCII 路径）
-        original_img = None
-        try:
-            original_img = _imread_any(image_path)
-        except Exception as e:
-            logger.debug(f"读取原图用于颜色提取失败: {e}")
-
+        original_img = _imread_any(image_path) if results else None
         for r in results:
             if isinstance(r, dict):
                 r.setdefault("clean_enabled", True)
@@ -6490,7 +6422,9 @@ class PPTCloneApp(QMainWindow):
                     m["font_size"] = int(self.fit_font_size_pt_like_ppt(str(m.get("text") or ""), w_s, h_s))
                 except Exception:
                     pass
-
+            elif ppt_scale != 1.0:
+                # A stored size is in canvas points. Auto-fit above already used scaled bounds.
+                m["font_size"] = max(1, round(fs * ppt_scale))
             out.append(m)
 
         return out
@@ -6519,7 +6453,13 @@ class PPTCloneApp(QMainWindow):
         exporter = self._build_ppt_exporter(export_items)
         for _, export_path, boxes in export_items:
             exporter.add_image_with_text_boxes(export_path, boxes)
-        return exporter.save(output_path)
+        saved = exporter.save(output_path)
+        if not saved and isinstance(exporter.save_error, PermissionError):
+            raise PermissionError(self._t(
+                "无法写入文件。请关闭已打开的演示文稿，或选择可写目录。",
+                "Close the presentation if it is open, or choose a writable folder.",
+            )) from exporter.save_error
+        return saved
 
     def export_ppt(self):
         """导出PPT"""

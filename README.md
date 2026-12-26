@@ -28,12 +28,13 @@ The sample library report produced 17 editable text boxes. The script reads back
 
 ## Agent and CLI
 
-Run in PowerShell from the project directory after setup. The first command inspects a document. The second exports pages 1, 3, 4 and 5. Adjust the range to fit the input.
+Run in PowerShell from the project directory after setup. The first command inspects a document. The second exports pages 1, 3, 4 and 5. Adjust the range to fit the input. The third shares one OCR engine across independent files.
 
 ```powershell
 $python = ".\.venv-launcher\Scripts\python.exe"
 & $python .\agent.py ".\sample.pdf"
 & $python .\agent.py ".\sample.pdf" --mode hybrid --pages 1,3-5 -o ".\result.pptx"
+& $python .\agent.py --batch ".\sample.pdf" ".\photo.png" --output-dir ".\slides"
 ```
 
 Read JSON from stdout. Add `--text` only when the caller needs text and styles. Existing outputs are protected by default. The CLI runs on the CPU with local solid fill. First use may download OCR models. [CLI options, return values and errors](docs/agent.md)
@@ -263,6 +264,8 @@ After installing dependencies:
 .\.venv-launcher\Scripts\python.exe scripts\preflight.py
 .\.venv-launcher\Scripts\python.exe -m unittest discover -s tests -v
 ```
+
+The [Windows regression workflow](.github/workflows/regression.yml) runs the editor, Agent and synthetic tests without model downloads. To repeat the installation, one-click startup, real OCR, batch timing and independent rendering checks, run **PowerOCR regression tests** manually in GitHub Actions. The additional jobs use temporary runners and download dependencies, model weights and LibreOffice.
 
 ## Measurements and limits
 

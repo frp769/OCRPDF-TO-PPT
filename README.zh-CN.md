@@ -1,29 +1,42 @@
 [English](README.md) | 中文
 
-# OCRPDF-TO-PPT（PowerOCR Presentation）
+# OCRPDF-TO-PPT · PowerOCR Presentation
 
-OCRPDF-TO-PPT 是一款面向 Windows 的桌面工具，可将图片或 PDF 页面经过 OCR 识别后导出为可继续编辑的 PowerPoint（`.pptx`）。导出时，原图或去字后的图片作为幻灯片背景，识别出的文字区域则转换成可移动、可修改、可重新排版的 PPT 文本框。
+把 PDF、照片和截图转换为可编辑的 PowerPoint。Windows 编辑器适合逐页校对，命令行适合交给 Agent 批量处理。每页保留一张背景图，文字是可以单独移动、改字和调色的 PPT 文本框。图表、照片和表格线留在背景中。
 
-日常使用无需打开控制台：安装依赖后，双击项目根目录的 **`一键启动 OCRPDF-TO-PPT.bat`** 即可启动。
+**首次安装**　解压后双击 `安装或修复依赖.bat`。安装完成后双击 `一键启动 OCRPDF-TO-PPT.bat`。支持 Windows 10 1809 及以上版本和 Windows 11 x64。
 
-![PowerOCR 当前主界面](docs/images/main-window.png)
+![Windows 编辑器提取 PDF 原文，显示字体、字号、颜色和实际导出底图](docs/images/main-window.png)
 
 ## 选择转换方式
 
-- **文字版 PDF** 直接拖入窗口，点击“提取原文”。程序会在临时副本中分离文字与背景，跳过已有文字框、选区或去字底图的页面。支持撤销。
-- **图片和扫描件** 运行 OCR 后校对文字。检查右侧的“图像估算”标识，可手动修改字体、小数字号、颜色、粗体和斜体，再去字并导出。混合文档可在提取原文后对扫描页逐页运行 OCR。
-- **Agent 和批量处理** 可用 [agent.py 命令行说明](docs/agent.md) 无窗口执行识别、提取样式并导出 PPTX。首次 OCR 可能下载模型。
+| 文件 | 推荐操作 | 校对要点 |
+| --- | --- | --- |
+| 能选中文字的 PDF | 拖入窗口，点「提取原文」后导出 | 直接读取横排原文的字体、颜色和字号。已编辑、有选区或已有去字结果的页面会跳过 |
+| 图片或扫描件 | OCR 本页或框选区域，校对后去字 | 字体来自本机字库匹配，字号和颜色来自估算。检查小字、阴影和复杂底色 |
+| 同一页既有原文又有截图 | Agent 选择 `--mode hybrid` | 先分离原文，再识别剩余底图。默认 `auto` 在这类页只提取原文 |
 
-## 当前版本亮点
+选中文字框后可以输入小数字号、修改 RGB、调整粗体和斜体，或使用格式刷。**还原样式**会恢复刚提取的字体、字号和颜色，保留校对过的文字与位置。状态栏显示当前页文字框数量、预览底图和实际导出底图。切换到原图预览不会清除已有去字结果。
 
-- Ribbon 风格界面：功能集中在“开始 / 编辑 / 视图 / 设置”四个选项卡中。
-- 多页编辑：支持导入图片与 PDF、新建空白页、复制页面、调整顺序和缩略图导航。
-- OCR 与选区：可识别当前页或全部页面，也可框选 ROI 后只处理指定区域。
-- 可编辑文本框：支持移动、缩放、双击改字、字体大小、颜色、粗体、对齐、背景色和透明度。
-- **多选删除**：按住 `Ctrl` 依次点击多个文本框可增减选择，按 `Delete` 会一次删除所有已选文本框。
-- 三种去字方式：智能去字、纯色填充、IOPaint；均提供当前页与全部页面操作。
-- 可编辑 PPTX：导出的文本仍是 PowerPoint 文本框，可在 PowerPoint 中继续修改。
-- 一键启动：脚本自动使用项目专用环境并以无控制台方式启动 GUI。
+## 看一次实际转换
+
+| 合成 PDF 原稿 | 导出的 PPTX，经 LibreOffice Impress 渲染 |
+| --- | --- |
+| ![合成图书馆回访数据原稿](docs/images/source.png) | ![可编辑幻灯片的实际渲染](docs/images/export.png) |
+
+这份虚构的图书馆月报生成了 17 个独立文本框。脚本逐框读回正文、字体、字号和 RGB，再检查渲染后的 37 个词是否完整。数字和标题都可修改，柱形图属于底图。[查看演示脚本](tests/make_demo.py) · [查看渲染测试](https://github.com/frp769/OCRPDF-TO-PPT/actions/runs/51994217726)
+
+## 让 Agent 使用
+
+安装完成后，在项目目录用 PowerShell 执行。第一条只检查文件，第二条只导出第 1、3、4、5 页。请按实际页数调整。
+
+```powershell
+$python = ".\.venv-launcher\Scripts\python.exe"
+& $python .\agent.py ".\样本.pdf"
+& $python .\agent.py ".\样本.pdf" --mode hybrid --pages 1,3-5 -o ".\结果.pptx"
+```
+
+标准输出是 JSON，默认省略正文，添加 `--text` 可获取文字和样式。已有文件默认不会被覆盖。首次 OCR 可能下载模型，Agent 使用本地 CPU 与单色填充。[命令、返回值和错误处理](docs/agent.md)
 
 ## 当前界面
 
@@ -62,7 +75,7 @@ OCRPDF-TO-PPT 是一款面向 Windows 的桌面工具，可将图片或 PDF 页�
 
 ## 系统要求
 
-- Windows 10/11，64 位。
+- Windows 10 1809（内部版本 17763）及以上或 Windows 11，x64。
 - Python 3.13，项目自带的安装与启动脚本会检查此版本。
 - 首次安装依赖和首次下载 OCR 模型时需要网络连接。
 - 建议预留数 GB 磁盘空间供 Python 环境和 OCR 模型使用。
@@ -82,7 +95,7 @@ cd OCRPDF-TO-PPT
 
 ### 2. 首次安装或修复依赖
 
-双击 `安装或修复依赖.bat`。脚本会自动检查 Python 3.13，创建或修复 `.venv-launcher`，安装依赖并验证关键模块。
+双击 `安装或修复依赖.bat`。脚本会自动检查 Python 3.13 x64，优先复制已有的 Python，找不到时下载并验证官方安装程序的签名。它会准备 `.runtime` 和 `.venv-launcher`，安装依赖并验证关键模块。
 
 ### 3. 日常一键启动
 
@@ -191,7 +204,7 @@ py -3.13 -m venv .venv
 
 ## 配置与隐私
 
-- 程序运行配置保存在本地 `settings.json`。
+- 程序运行配置保存在本地 `settings.json`，上一次有效版本保存在 `settings.json.bak`，主文件损坏时可回读备份。
 - `settings.json` 可能包含本机路径或私有服务地址，因此已被 `.gitignore` 排除。
 - 可复制 `settings.example.json` 作为安全配置模板；示例只使用 localhost。
 - 虚拟环境、日志、模型缓存、AI/去字缓存、生成的 PDF/PPT 和压缩包均不会提交到 Git。
@@ -203,7 +216,7 @@ py -3.13 -m venv .venv
 
 1. 查看 `logs/launcher.log`；
 2. 双击 `安装或修复依赖.bat`；
-3. 确认系统可以运行 `py -3.13`；
+3. 确认 `.runtime` 和 `.venv-launcher` 所在目录可以写入，并检查磁盘空间。
 4. 若安全软件拦截脚本，请允许项目目录中的 BAT、PowerShell 和 `pythonw.exe`。
 
 ### OCR 首次启动较慢
@@ -234,6 +247,8 @@ OCRPDF-TO-PPT/
 │  └─ preflight.py              # 启动前依赖检查
 ├─ launcher.pyw                 # Windows 图形启动器
 ├─ main.py                      # Ribbon 界面与主工作流
+├─ agent.py                     # Agent 命令行入口
+├─ style_match.py               # 原文分离与字形匹配
 ├─ ocr_engine.py                # PaddleOCR 2.x/3.x 兼容封装
 ├─ ppt_export.py                # 可编辑 PPTX 导出
 ├─ settings.example.json        # 安全的本地配置示例
@@ -250,11 +265,38 @@ OCRPDF-TO-PPT/
 .\.venv-launcher\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
+## 实测与限制
+
+在 Linux x64、Python 3.12、PyMuPDF 1.26.6 和 python-pptx 1.0.2 上，合成一页 960 × 540 点的 PDF，排入 300 个横排文字框。每项先预热一次，再测五次取中位数。输入、输出均在内存中，计时后重新打开 PPTX 校验背景和 300 个文字框的顺序。
+
+| 操作 | 修改前 `3f2d3d3` | 修改后 `465e261` |
+| --- | ---: | ---: |
+| 分离原文并生成背景 PNG | 500.8 ms | 41.1 ms |
+| Agent 原文转换，含 PPTX 序列化 | 605.3 ms | 244.9 ms |
+
+这组数据只适用于所测的密集文字页，不包含 OCR 推理、模型下载或磁盘 I/O。优化只在完整提取并核对全部字符、没有链接、批注或表单的页面启用。部分提取仍按区域去字。不同设备、文档和渲染器会有差异。
+
+[Windows 安装和真实 OCR 测试](https://github.com/frp769/OCRPDF-TO-PPT/actions/runs/51994439258) 在干净工作区用现有的 Python 3.13 x64 建立环境，通过启动预检。合成页有一个可选标题和一张含有 HELLO 2026 的图片。默认模式返回 1 个框，混排模式通过 PP-OCRv6 medium CPU 返回 2 个框，并保留蓝色粗体标题。这一页不能代表任意扫描件的识别准确率。
+
+- 字体没有嵌入演示文稿。缺字库时 PowerPoint 会替代字体，字形和行距可能变化。旋转、竖排、低对比度和复杂底色需要复核。
+- 超大 PDF 页面会等比降低渲染分辨率，最长边不超过约 8192 像素。超宽截图也会限制 OCR 工作图尺寸。细节不足时建议先裁切再识别。
+- 仅有原图而没有去字底图时，原字与新文字框可能重叠。单色填充可能遮盖背景细节，建议先检查预览。
+- 这轮独立渲染使用 LibreOffice Impress。Windows 上的 Microsoft PowerPoint 排版仍建议使用实际演示设备复核。
+
+```powershell
+$python = ".\.venv-launcher\Scripts\python.exe"
+& $python -m tests.benchmark_native --memory
+& $python -m tests.make_demo .\demo-output --editor
+& $python -m tests.smoke_hybrid
+```
+
+省略 `--memory` 时基准脚本会改从临时文件读取 PDF。比较历史版本时请在两边使用相同脚本和运行环境。演示输出目录必须尚不存在。若 PATH 中已有 LibreOffice，可加 `--impress` 渲染 PPTX。最后一条会使用真实模型，首次运行可能下载模型。
+
 ## 来源与许可状态
 
 本项目基于 [Tansuo2021/OCRPDF-TO-PPT](https://github.com/Tansuo2021/OCRPDF-TO-PPT)。来源说明和许可状态见 [NOTICE.md](NOTICE.md)。
 
-准备此私有仓库时，上游没有提供明确的许可证，因此本仓库保持私有。在获得许可或确认许可证条款前，请勿公开仓库或重新分发代码。
+最初准备本仓库时，上游没有提供明确的许可证。仓库的可见性不代表授予开源许可。在获得许可或确认许可证条款前，请勿公开仓库或重新分发代码。
 
 ## 致谢
 

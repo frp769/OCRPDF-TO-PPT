@@ -1,10 +1,12 @@
 """Run python -m tests.benchmark_native in the checkout under test."""
+import argparse
 import contextlib
 import io
 from pathlib import Path
 import statistics
 import tempfile
 import time
+from unittest.mock import patch
 
 import fitz
 from pptx import Presentation
@@ -55,8 +57,24 @@ def benchmark(doc, source):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as directory, fitz.open() as doc:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--memory", action="store_true", help="Exclude input filesystem access")
+    args = parser.parse_args()
+    with fitz.open() as doc:
         dense_page(doc)
-        path = Path(directory) / "sample.pdf"
-        doc.save(path)
-        benchmark(doc, path)
+        if args.memory:
+            # Keep the normal converter and only substitute the source file open.
+            real_open, data = fitz.open, doc.tobytes()
+
+            def open_sample(*args, **kwargs):
+                if args == ("sample.pdf",):
+                    return real_open(stream=data, filetype="pdf")
+                return real_open(*args, **kwargs)
+
+            with patch.object(fitz, "open", open_sample):
+                benchmark(doc, Path("sample.pdf"))
+        else:
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "sample.pdf"
+                doc.save(path)
+                benchmark(doc, path)

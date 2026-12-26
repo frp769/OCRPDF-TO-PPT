@@ -1,29 +1,42 @@
 [中文](README.zh-CN.md) | English
 
-# OCRPDF-TO-PPT (PowerOCR Presentation)
+# OCRPDF-TO-PPT · PowerOCR Presentation
 
-OCRPDF-TO-PPT is a Windows desktop application that turns images and PDF pages into editable PowerPoint files (`.pptx`) with OCR. The original image, or a cleaned copy with source text removed, becomes the slide background. Recognized text is exported as movable, editable PowerPoint text boxes.
+Turn PDFs, scans and screenshots into editable PowerPoint slides. Use the Windows editor for visual corrections or the command line for unattended jobs. Each slide contains a background image and movable text boxes. Charts, photos and table lines stay in the background.
 
-Daily use does not require a console. After installing the dependencies, double-click **`一键启动 OCRPDF-TO-PPT.bat`** in the project root.
+**First run**　Extract the project and double-click `安装或修复依赖.bat` to install dependencies. Then open `一键启动 OCRPDF-TO-PPT.bat`. Requires 64-bit Windows 10 version 1809 or later, or Windows 11 x64.
 
-![Current PowerOCR main window](docs/images/main-window.png)
+![Windows editor showing a PDF text selection, point size, color and export background](docs/images/main-window.png)
 
 ## Choose a conversion path
 
-- For text PDFs, drop the document into the window and choose **PDF Text**. This separates horizontal text from its background on a temporary copy and skips pages with edits, selections or cleaning results. Undo restores the previous state.
-- For scans and images, use OCR, check the estimated font, fractional point size, color, bold and italic in the inspector, then clean and export.
-- For unattended processing, see the [agent.py CLI guide](docs/agent.md). It supports JSON inspection and editable PPTX output.
+| Input | Use | What to check |
+| --- | --- | --- |
+| PDF with selectable text | Drop it into the editor and choose **PDF Text** | Reads horizontal text, font, color and size. Skips edited pages, active selections and existing cleaned backgrounds |
+| Image or scan | Run OCR for a page or region, proofread, then clean | Font matching uses installed faces. Review small text, shadows and textured areas |
+| PDF with a native heading and a screenshot on the same page | Use `--mode hybrid` in the CLI | Extracts the heading first and runs OCR on the remaining image. Default `auto` only extracts native text here |
 
-## Highlights
+Select a box to adjust fractional point size, RGB, bold or italic. Use the format brush to copy a style. **Restore style** recovers the extracted typeface, size and color while keeping text edits and placement. The status bar shows the box count and the backgrounds used for preview and export. Switching the preview back to the original leaves the cleaned export intact.
 
-- Ribbon interface organized into Home, Edit, View, and Settings tabs.
-- Multi-page workflow with image/PDF import, blank slides, duplication, ordering, and thumbnail navigation.
-- OCR for the current page or all pages, with an optional ROI for targeted processing.
-- Editable boxes with move, resize, text editing, font size, color, bold, alignment, background color, and opacity controls.
-- **Multi-select deletion:** hold `Ctrl` and click boxes to add or remove them from the selection, then press `Delete` to remove every selected box at once.
-- Three cleaning modes: Smart Clean, Solid Fill, and IOPaint, each available for the current page or all pages.
-- Editable PPTX output that remains easy to refine in PowerPoint.
-- One-click launcher that uses the project environment and opens the GUI without a console window.
+## A real conversion
+
+| Synthetic source PDF | Exported PPTX rendered by LibreOffice Impress |
+| --- | --- |
+| ![Original synthetic library report](docs/images/source.png) | ![Rendered editable presentation](docs/images/export.png) |
+
+The sample library report produced 17 editable text boxes. The script reads back each string, font, point size and RGB value, then checks all 37 words after rendering. Edit the numbers and headings independently of the bars. [Demo script](tests/make_demo.py) · [Render check](https://github.com/frp769/OCRPDF-TO-PPT/actions/runs/51994217726)
+
+## Agent and CLI
+
+Run in PowerShell from the project directory after setup. The first command inspects a document. The second exports pages 1, 3, 4 and 5. Adjust the range to fit the input.
+
+```powershell
+$python = ".\.venv-launcher\Scripts\python.exe"
+& $python .\agent.py ".\sample.pdf"
+& $python .\agent.py ".\sample.pdf" --mode hybrid --pages 1,3-5 -o ".\result.pptx"
+```
+
+Read JSON from stdout. Add `--text` only when the caller needs text and styles. Existing outputs are protected by default. The CLI runs on the CPU with local solid fill. First use may download OCR models. [CLI options, return values and errors](docs/agent.md)
 
 ## Current interface
 
@@ -61,7 +74,7 @@ The View tab contains text-background, color-picking, opacity, and PowerPoint pr
 
 ## Requirements
 
-- 64-bit Windows 10 or 11.
+- Windows 10 build 17763 or later, or Windows 11 on x64.
 - Python 3.13; the bundled Windows setup and launch scripts check this version.
 - An internet connection for first-time dependency installation and OCR model downloads.
 - Several GB of free disk space is recommended for the Python environment and OCR models.
@@ -81,7 +94,7 @@ You can also download and extract the repository ZIP.
 
 ### 2. Install or repair dependencies
 
-For the first run, double-click `安装或修复依赖.bat`. It checks Python 3.13, creates or repairs `.venv-launcher`, installs the dependencies, and validates the key imports.
+For the first run, double-click `安装或修复依赖.bat`. It uses an existing Python 3.13 x64 installation or downloads the official installer and verifies its signature. It prepares `.runtime` and `.venv-launcher`, installs the dependencies, and validates the key imports.
 
 ### 3. Start the application
 
@@ -190,7 +203,7 @@ This manual `.venv` is separate from the launcher's `.venv-launcher` environment
 
 ## Configuration and privacy
 
-- Runtime configuration is stored locally in `settings.json`.
+- Runtime configuration is stored locally in `settings.json`. The previous valid version is kept in `settings.json.bak` for recovery.
 - Because it may contain local paths or private service endpoints, `settings.json` is excluded by `.gitignore`.
 - Copy `settings.example.json` when you need a safe template; it contains localhost endpoints only.
 - Virtual environments, logs, model caches, AI/cleaning caches, generated PDF/PPT files, and archives are excluded from Git.
@@ -202,7 +215,7 @@ This manual `.venv` is separate from the launcher's `.venv-launcher` environment
 
 1. Inspect `logs/launcher.log`.
 2. Run `安装或修复依赖.bat` again.
-3. Confirm that `py -3.13` works.
+3. Check available disk space and write access to `.runtime` and `.venv-launcher`.
 4. If security software blocked the scripts, allow the project's BAT, PowerShell, and `pythonw.exe` processes.
 
 ### The first OCR run is slow
@@ -233,6 +246,8 @@ OCRPDF-TO-PPT/
 │  └─ preflight.py              # Dependency validation
 ├─ launcher.pyw                 # Windows GUI launcher
 ├─ main.py                      # Ribbon UI and main workflow
+├─ agent.py                     # Headless JSON interface
+├─ style_match.py               # Native extraction and raster font matching
 ├─ ocr_engine.py                # PaddleOCR 2.x/3.x compatibility
 ├─ ppt_export.py                # Editable PPTX export
 ├─ settings.example.json        # Safe local configuration example
@@ -249,11 +264,38 @@ After installing dependencies:
 .\.venv-launcher\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
+## Measurements and limits
+
+The test uses one synthetic 960 × 540 pt PDF with 300 horizontal text boxes. Each operation ran once to warm up and five times for the median. Both input and output were in memory on Linux x64, Python 3.12, PyMuPDF 1.26.6 and python-pptx 1.0.2. After timing, the test reopened the presentation and checked the background and the order of all 300 boxes.
+
+| Operation | Before `3f2d3d3` | After `465e261` |
+| --- | ---: | ---: |
+| Remove native text and produce the background PNG | 500.8 ms | 41.1 ms |
+| Native Agent conversion including PPTX serialization | 605.3 ms | 244.9 ms |
+
+These medians apply to this dense page only. They exclude OCR inference, downloads and disk I/O. The fast path requires complete matching text and no links, annotations or form fields. Partial selections still use individual regions. Hardware and document structure affect timing.
+
+[Windows installation and real OCR test](https://github.com/frp769/OCRPDF-TO-PPT/actions/runs/51994439258) built a clean environment from an available Python 3.13 x64 and passed the startup preflight. On a page with one native heading and a picture reading HELLO 2026, auto returned one box. Hybrid returned two using PP-OCRv6 medium on the CPU, preserving the blue bold heading. One sample cannot predict recognition accuracy on other scans.
+
+- Fonts are not embedded. Missing fonts can change glyphs and line spacing. Review rotated or vertical writing, low contrast and complex backgrounds.
+- Very large PDF pages are scaled proportionally before rendering, with a longest edge of about 8192 pixels or less. OCR working images also have a width limit. Crop first when fine detail matters.
+- Original lettering can show through editable text if the background has not been cleaned. Solid fill can obscure texture. Review the preview before exporting.
+- This independent render used LibreOffice Impress. Check final typography in Microsoft PowerPoint on the presentation device.
+
+```powershell
+$python = ".\.venv-launcher\Scripts\python.exe"
+& $python -m tests.benchmark_native --memory
+& $python -m tests.make_demo .\demo-output --editor
+& $python -m tests.smoke_hybrid
+```
+
+Omit `--memory` to read a temporary PDF instead. Use the same script and environment on both revisions when comparing timings. The demo requires a new output directory. Add `--impress` with LibreOffice on PATH to render the PPTX. The last command runs real inference and may download models.
+
 ## Source and license status
 
 This project is based on [Tansuo2021/OCRPDF-TO-PPT](https://github.com/Tansuo2021/OCRPDF-TO-PPT). See [NOTICE.md](NOTICE.md) for attribution and license status.
 
-The upstream repository did not include an explicit license when this private repository was prepared. Keep this repository private, and do not redistribute the code until permission or license terms are confirmed.
+The upstream repository did not include an explicit license when this repository was prepared. Visibility does not grant a license. Keep this repository private, and do not redistribute the code until permission or license terms are confirmed.
 
 ## Acknowledgements
 

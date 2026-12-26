@@ -369,7 +369,9 @@ GLOBAL_STYLE = f"""
     QWidget#RightPanel QPushButton {{ background: #FFFFFF; border: 1px solid #D7DEE7; border-radius: 6px; padding: 7px 10px; }}
     QWidget#RightPanel QPushButton:hover {{ background: #F8FAFC; border-color: #AAB7C4; }}
     QLineEdit, QTextEdit, QComboBox {{ background: #FFFFFF; border: 1px solid #D7DEE7; border-radius: 5px; padding: 5px; }}
-    QLineEdit:focus, QTextEdit:focus, QComboBox:focus {{ border: 1px solid #E0523D; }}
+    QDoubleSpinBox {{ border: 1px solid #D7DEE7; border-radius: 5px; padding: 4px 22px 4px 4px; }}
+    QDoubleSpinBox QLineEdit {{ border: none; padding: 0; }}
+    QDoubleSpinBox:focus, QLineEdit:focus, QTextEdit:focus, QComboBox:focus {{ border: 1px solid #E0523D; }}
     QLabel#ExportStatus {{ color: #E2ECF7; background: transparent; padding-left: 10px; }}
     QWidget#RightPanel QLabel#StyleSource {{ color: #34516B; background: #EEF4FA; padding: 6px; border-radius: 4px; }}
     QWidget#RightPanel QPushButton:disabled {{ color: #737F8F; background: #F5F7FA; }}
@@ -4092,7 +4094,7 @@ class PPTCloneApp(QMainWindow):
             cl.addWidget(btn_gh)
 
             # Show a short label; keep full URL in tooltip (and in the actual link target).
-            lb_gh = QLabel(f'<a style="color:#465C71;text-decoration:none" href="{url}">{self._t("开源地址", "GitHub")}</a>')
+            lb_gh = QLabel(f'<a style="color:#465C71;text-decoration:none" href="{url}">{self._t("项目仓库", "GitHub")}</a>')
             lb_gh.setOpenExternalLinks(True)
             lb_gh.setToolTip(url)
             lb_gh.setStyleSheet("font-size: 12px; color: #0b57d0;")
@@ -4705,7 +4707,7 @@ class PPTCloneApp(QMainWindow):
         self.size_input = QDoubleSpinBox()
         self.size_input.setRange(1, FONT_SIZE_MAX)
         self.size_input.setDecimals(2)
-        self.size_input.setFixedWidth(106)
+        self.size_input.setFixedWidth(110)
         self.size_input.setValue(12)
         self.size_input.setSuffix(" pt")
         self.size_input.setKeyboardTracking(False)
@@ -4747,6 +4749,7 @@ class PPTCloneApp(QMainWindow):
         ts.addWidget(self.text_color_preview, 0, 0, 1, 1)
         self.btn_text_color = QPushButton(self._t("文字颜色", "Text color"))
         self.btn_text_color.setIcon(_safe_qta_icon("fa5s.font", color="#666"))
+        self.btn_text_color.setToolTip(self._t("更改文字颜色", "Change text color"))
         self.btn_text_color.clicked.connect(self.choose_text_color)
         self.btn_text_color.setEnabled(False)
         self.btn_text_color.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
@@ -5935,6 +5938,7 @@ class PPTCloneApp(QMainWindow):
         self.style_source.setToolTip("")
         self.restore_type.setEnabled(False)
         self.btn_text_color.setText(self._t("文字颜色", "Text color"))
+        self.btn_text_color.setAccessibleName(self.btn_text_color.text())
         self.text_color_preview.setStyleSheet("background: #E3E9F0; border-radius: 5px;")
 
     def _refresh_auto_text_colors_for_image(self, image_path):
@@ -6246,8 +6250,9 @@ class PPTCloneApp(QMainWindow):
         tc = m.get("text_color", [0, 0, 0])
         if isinstance(tc, (list, tuple)) and len(tc) == 3:
             try:
-                self.btn_text_color.setText(QColor(*tc).name().upper())
-                self.btn_text_color.setAccessibleName(self._t("文字颜色", "Text color"))
+                hex_color = QColor(*tc).name().upper()
+                self.btn_text_color.setText(hex_color)
+                self.btn_text_color.setAccessibleName(self._t("文字颜色 ", "Text color ") + hex_color)
                 self.text_color_preview.setStyleSheet(
                     f"background-color: rgb({int(tc[0])},{int(tc[1])},{int(tc[2])}); border: 1px solid #ccc;"
                 )

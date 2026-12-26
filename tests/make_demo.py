@@ -79,8 +79,9 @@ def capture_editor(source, directory):
             patch.object(QFileDialog, "getOpenFileNames", return_value=([str(source)], "")):
         window = main.PPTCloneApp()
         try:
-            window.resize(1460, 880)
             window.show()
+            app.processEvents()
+            window.resize(1460, 880)
             app.processEvents()
             window.act_import_pdfs.trigger()
             app.processEvents()

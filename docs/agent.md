@@ -9,7 +9,7 @@ $python = ".\.venv-launcher\Scripts\python.exe"
 & $python .\agent.py ".\截图.png" --mode ocr -o ".\截图.pptx"
 ```
 
-第一条只返回页码、处理方式和文字框数量。第二条提取第 1、3、4、5 页，生成四张幻灯片并输出正文和样式。第三条对图片做本机 OCR。把路径和页码替换为实际值。首次 OCR 可能下载模型。命令行只用本机 CPU 和本地填充，不调用 IOPaint。
+第一条只返回页码、处理方式和文字框数量。第二条提取第 1、3、4、5 页，生成四张幻灯片并输出正文和样式。第三条对图片做本机 OCR。把路径和页码替换为实际值。照片坐标按 EXIF 纠正方向后计算，透明图层先与白底合成。首次 OCR 可能下载模型。命令行只用本机 CPU 和本地填充，不调用 IOPaint。
 
 ## 选取处理方式
 
@@ -51,4 +51,4 @@ Run from the project root after setup. Pass one PDF or single-frame image per ca
 
 Auto prefers horizontal PDF text on each page. Hybrid extracts it first and runs OCR on the remaining background when raster images are present. Native mode requires extractable text on every selected page. OCR mode processes the whole page. Auto and hybrid preserve empty pages without starting the model. The CLI uses local CPU inference and solid fill, never remote inpainting. Model downloads may occur on first use. `--keep-image` disables solid fill but can produce double text.
 
-The JSON `page` is the original 1-based page number. `method` is `native`, `ocr`, `hybrid` or `blank`. On export, `background` is `native`, `fill`, `native+fill` or `original`. Coordinates are [left, top, width, height] in source image pixels or rendered PDF pixels. The PDF scale defaults to 2. Oversized pages report their actual `pdf_zoom`. Canvas sizes are in points at 96 DPI, and scale with the background when fitting the output slide.
+The JSON `page` is the original 1-based page number. `method` is `native`, `ocr`, `hybrid` or `blank`. On export, `background` is `native`, `fill`, `native+fill` or `original`. Coordinates are [left, top, width, height] in source image pixels or rendered PDF pixels. Images use the EXIF-corrected orientation, with transparency composited over white. The PDF scale defaults to 2. Oversized pages report their actual `pdf_zoom`. Canvas sizes are in points at 96 DPI, and scale with the background when fitting the output slide.

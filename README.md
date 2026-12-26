@@ -108,7 +108,7 @@ PaddleOCR/PaddleX may download models the first time OCR is used. Models remain 
 
 ### 1. Import images or a PDF
 
-- Click Import Image or press `Ctrl+O`.
+- Click Import Image or press `Ctrl+O`. Photos follow their EXIF orientation. Transparent pixels are composited over white. WebP images use a temporary PNG for export. The source file stays unchanged.
 - Click Import PDF or press `Ctrl+Shift+O`.
 - PDF pages are rendered as images and added to the thumbnail list on the left.
 - You can also create blank slides, duplicate the current slide, delete slides, and change their order.

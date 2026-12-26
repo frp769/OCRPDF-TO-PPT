@@ -13,6 +13,30 @@ def ocr_image_size(width, height):
     return max(1, width * target_height // height), target_height
 
 
+def needs_image_copy(image):
+    """Check for mismatches between Qt, OpenCV and PowerPoint image readers."""
+    return (image.format == "WEBP" or image.getexif().get(274, 1) in range(2, 9)
+            or "A" in image.getbands() or "transparency" in image.info)
+
+
+def slide_rgb(image):
+    """Orient for display and composite transparency over the white slide."""
+    from PIL import Image, ImageOps
+
+    if image.getexif().get(274, 1) in range(2, 9):
+        image = ImageOps.exif_transpose(image)
+    if "A" in image.getbands() or "transparency" in image.info:
+        rgba = image.convert("RGBA")
+        result = Image.new("RGB", rgba.size, "white")
+        result.paste(rgba, mask=rgba.getchannel("A"))
+    else:
+        result = image.convert("RGB")
+    # Working PNGs should not reapply EXIF orientation or include location data.
+    result.info.pop("exif", None)
+    result.info.pop("transparency", None)
+    return result
+
+
 def _load_cv2_numpy():
     import cv2
     import numpy as np

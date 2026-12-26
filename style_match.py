@@ -4,16 +4,45 @@ import re
 import unicodedata
 
 
+def _without_subset(name):
+    return re.sub(r"^[A-Z]{6}\+", "", name).strip()
+
+
+@lru_cache(maxsize=512)
 def _family(name):
-    name = re.sub(r"^[A-Z]{6}\+", "", name).strip()
+    name = _without_subset(name)
     name = re.sub(r"(?i)[,-]?(?:bolditalic|boldoblique|bold|regular|italic|oblique)(?:mt)?$", "", name)
+    # Office expects the display family, not a PDF PostScript face name.
+    cjk = re.fullmatch(r"Noto(Sans|Serif)CJK(sc|tc|jp|kr|hk)", name, re.I)
+    if cjk:
+        return f"Noto {cjk[1].title()} CJK {cjk[2].upper()}"
+    han = re.fullmatch(r"SourceHan(Sans|Serif)(CN|SC|TC|TW|JP|KR|HK)", name, re.I)
+    if han:
+        return f"Source Han {han[1].title()} {han[2].upper()}"
     return {
+        "arialnarrow": "Arial Narrow", "arialblack": "Arial Black",
+        "couriernewpsmt": "Courier New", "couriernewps": "Courier New",
+        "calibri-light": "Calibri Light", "calibrilight": "Calibri Light",
+        "cambriamath": "Cambria Math", "segoeui": "Segoe UI",
+        "microsoftyaheilight": "Microsoft YaHei Light", "microsoftyahei-light": "Microsoft YaHei Light",
+        "microsoftjhenghei": "Microsoft JhengHei", "microsoftjhengheiui": "Microsoft JhengHei UI",
         "arialmt": "Arial", "timesnewromanpsmt": "Times New Roman",
         "timesnewromanps": "Times New Roman", "times": "Times New Roman",
         "times-roman": "Times New Roman", "helvetica": "Arial", "courier": "Courier New",
         "microsoftyahei": "Microsoft YaHei", "microsoftyaheiui": "Microsoft YaHei UI",
         "heiti": "SimHei", "simsun": "SimSun", "simhei": "SimHei", "stsong-light": "SimSun",
     }.get(name.casefold(), name or "Microsoft YaHei")
+
+
+def _resolve_family(name, resources):
+    # Some MuPDF versions truncate long names in text spans. Only recover
+    # a missing suffix when the page identifies one unambiguous resource.
+    name = _without_subset(name)
+    if name and resources:
+        candidates = {full for full in resources if full.startswith(name)}
+        if len(candidates) == 1:
+            name = candidates.pop()
+    return _family(name)
 
 
 def pdf_zoom(page):
@@ -30,6 +59,8 @@ def pdf_boxes(page, zoom=2.0):
     result = []
     if page.rotation:
         return result
+    families = {}
+    resources = None
     flags = fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES
     for block in page.get_text("dict", flags=flags)["blocks"]:
         for line in block.get("lines", []):
@@ -45,9 +76,17 @@ def pdf_boxes(page, zoom=2.0):
                 if right <= left or bottom <= top:
                     continue
                 color = span["color"]
+                face = span["font"]
+                if face not in families:
+                    if len(face) >= 24 and resources is None:
+                        try:
+                            resources = {_without_subset(row[3]) for row in page.get_fonts() if row[3]}
+                        except (RuntimeError, ValueError):
+                            resources = set()
+                    families[face] = _resolve_family(face, resources if len(face) >= 24 else None)
                 result.append({
                     "text": text, "rect": [left, top, right - left, bottom - top],
-                    "font_family": _family(span["font"]),
+                    "font_family": families[face],
                     "font_size": max(1, round(span["size"] * zoom * 72 / 96, 2)),
                     "bold": bool(span["flags"] & 16), "italic": bool(span["flags"] & 2),
                     "text_color": [(color >> shift) & 255 for shift in (16, 8, 0)],

@@ -17,6 +17,28 @@ from ppt_export import PPTExporter
 from style_match import pdf_boxes, pdf_zoom, match_pdf_styles, fit_points, infer_raster_style, native_background
 
 
+class _OCRSession:
+    """Keep one lazy CPU model and Qt application per invocation."""
+
+    def __init__(self):
+        self.engine = None
+        self.app = None
+
+    def get_engine(self):
+        if self.engine is None:
+            if sys.platform != "win32":
+                os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+            root = Path(__file__).resolve().parent
+            cache = "model" if (root / "model").is_dir() else ".paddlex"
+            os.environ.setdefault("PADDLE_PDX_CACHE_HOME", str(root / cache))
+            os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
+            from PySide6.QtWidgets import QApplication
+            self.app = QApplication.instance() or QApplication([])
+            from ocr_engine import OCREngine
+            self.engine = OCREngine(use_gpu=False)
+        return self.engine
+
+
 def _ocr(path, spans, engine):
     import main
 
@@ -88,7 +110,7 @@ def _render_size(page):
 
 
 def convert(source, mode="auto", *, output=None, clean=True, include_text=False,
-            pages=None, overwrite=True):
+            pages=None, overwrite=True, session=None):
     """Accept a PDF or a single image. No graphical dialogs or remote cleaner."""
     source = Path(source)
     if source.suffix.casefold() not in {".pdf", ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}:
@@ -103,7 +125,8 @@ def convert(source, mode="auto", *, output=None, clean=True, include_text=False,
     if not is_pdf and mode == "native":
         raise ValueError("Native mode requires a PDF")
     report = {"pages": [], "boxes": 0}
-    engine = app = None
+    if session is None:
+        session = _OCRSession()
     with contextlib.ExitStack() as stack:
         if is_pdf:
             doc = stack.enter_context(fitz.open(str(source)))
@@ -152,20 +175,9 @@ def convert(source, mode="auto", *, output=None, clean=True, include_text=False,
                 with tempfile.TemporaryDirectory(prefix="powerocr-") as folder:
                     path = Path(folder) / "page.png"
                     path.write_bytes(data)
-                    if engine is None:
-                        if sys.platform != "win32":
-                            os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-                        root = Path(__file__).resolve().parent
-                        cache = "model" if (root / "model").is_dir() else ".paddlex"
-                        os.environ.setdefault("PADDLE_PDX_CACHE_HOME", str(root / cache))
-                        os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
-                        from PySide6.QtWidgets import QApplication
-                        app = QApplication.instance() or QApplication([])
-                        from ocr_engine import OCREngine
-                        engine = OCREngine(use_gpu=False)
                     # On mixed pages the PDF lettering has already been removed.
                     # Never re-estimate its styles or apply solid fill to those areas.
-                    recognized = _ocr(path, [] if mixed else spans, engine)
+                    recognized = _ocr(path, [] if mixed else spans, session.get_engine())
                     boxes = spans + recognized if mixed else recognized
                     if clean and recognized and output is not None:
                         data = _fill(path, recognized)
@@ -198,10 +210,53 @@ class JsonParser(argparse.ArgumentParser):
         self.exit(2)
 
 
+def _convert_one(source, output, args, session):
+    if output is not None:
+        if output.suffix.lower() != ".pptx" or output.resolve() == source.resolve():
+            raise ValueError("Choose a different .pptx destination")
+        if output.exists() and not args.overwrite:
+            raise FileExistsError("Output exists. Use --overwrite to replace it.")
+    return convert(source, args.mode, output=output, session=session,
+                   clean=not args.keep_image, include_text=args.text,
+                   pages=args.pages, overwrite=args.overwrite)
+
+
+def _batch(args, session):
+    """Process in input order. Never let a later job replace an earlier one."""
+    outputs = [args.output_dir / (p.stem + ".pptx") if args.output_dir else None
+               for p in args.batch]
+    if args.output_dir:
+        names = {str(p.resolve()).casefold() for p in outputs}
+        if len(names) != len(outputs):
+            raise ValueError("Duplicate output names. Use distinct input stems or separate batches.")
+        if names.intersection(str(p.resolve()).casefold() for p in args.batch):
+            raise ValueError("A batch output would overwrite an input")
+    files = []
+    for source, output in zip(args.batch, outputs):
+        entry = {"input": source.name}
+        try:
+            entry.update(_convert_one(source, output, args, session), ok=True)
+            if output:
+                entry["output"] = output.name
+        except Exception as exc:
+            entry.update(ok=False, error=str(exc))
+        files.append(entry)
+    failed = sum(not entry["ok"] for entry in files)
+    report = {"ok": failed == 0, "files": files, "failed": failed}
+    if failed:
+        report["error"] = f"{failed} of {len(files)} files failed"
+    return report
+
+
 def main(argv=None):
     parser = JsonParser(description=__doc__)
-    parser.add_argument("input", type=Path)
-    parser.add_argument("-o", "--output", type=Path, help="PPTX destination. Omit for inspection.")
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("input", nargs="?", type=Path)
+    inputs.add_argument("--batch", nargs="+", type=Path, metavar="FILE",
+                        help="Process several files in order using the same OCR model")
+    outputs = parser.add_mutually_exclusive_group()
+    outputs.add_argument("-o", "--output", type=Path, help="PPTX destination. Omit for inspection.")
+    outputs.add_argument("--output-dir", type=Path, help="Batch destination, one PPTX per input")
     parser.add_argument("--mode", choices=("auto", "native", "ocr", "hybrid"), default="auto")
     parser.add_argument("--pages", help="Increasing source page numbers and ranges, e.g. 1,3-5")
     parser.add_argument("--text", action="store_true", help="Include editable text and style in JSON")
@@ -211,19 +266,20 @@ def main(argv=None):
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args(argv)
     try:
-        if (args.clean or args.keep_image) and not args.output:
-            raise ValueError("Background options require --output")
-        if args.output:
-            if args.output.suffix.lower() != ".pptx" or args.output.resolve() == args.input.resolve():
-                raise ValueError("Choose a different .pptx destination")
-            if args.output.exists() and not args.overwrite:
-                raise FileExistsError("Output exists. Use --overwrite to replace it.")
+        if args.batch and args.output:
+            raise ValueError("Use --output-dir with --batch")
+        if args.input and args.output_dir:
+            raise ValueError("Use --output-dir only with --batch")
+        if (args.clean or args.keep_image) and not (args.output or args.output_dir):
+            raise ValueError("Background options require --output or --output-dir")
         with contextlib.redirect_stdout(sys.stderr):
-            result = convert(args.input, args.mode, output=args.output,
-                             clean=not args.keep_image, include_text=args.text,
-                             pages=args.pages, overwrite=args.overwrite)
-        print(json.dumps({"ok": True, **result}, ensure_ascii=True))
-        return 0
+            session = _OCRSession()
+            if args.batch:
+                report = _batch(args, session)
+            else:
+                report = {"ok": True, **_convert_one(args.input, args.output, args, session)}
+        print(json.dumps(report, ensure_ascii=True))
+        return 0 if report["ok"] else 1
     except Exception as exc:
         print(json.dumps({"ok": False, "error": str(exc)}))
         return 1

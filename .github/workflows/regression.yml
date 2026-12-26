@@ -40,3 +40,42 @@ jobs:
           python -m pip install --only-binary=:all: @deps
       - name: Run synthetic editor, PDF and Agent tests
         run: python -m unittest discover -s tests -v
+
+      - name: Check the synthetic demo in the desktop editor
+        run: python -m tests.make_demo demo --editor
+      - name: Capture reproducible synthetic editor PNG for the PR review
+        shell: python
+        run: |
+          import base64, hashlib, pathlib
+          data = pathlib.Path("demo/editor.png").read_bytes()
+          assert data.startswith(b"\x89PNG") and len(data) < 400000
+          print("SAMPLE_editor", len(data), hashlib.sha256(data).hexdigest())
+          for i in range(0, len(data), 3000):
+              print("PNG_editor", i, base64.b64encode(data[i:i+3000]).decode("ascii"))
+
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - name: Install the independent presentation renderer
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libreoffice-impress fonts-liberation
+          python -m pip install --only-binary=:all: pymupdf==1.28.0 python-pptx==1.0.2 pillow
+      - name: Run the Agent and check the rendered presentation
+        run: python -m tests.make_demo demo --impress
+      - name: Capture reproducible synthetic export PNG for the PR review
+        shell: python
+        run: |
+          import base64, hashlib, pathlib
+          data = pathlib.Path("demo/export.png").read_bytes()
+          assert data.startswith(b"\x89PNG") and len(data) < 400000
+          print("SAMPLE_export", len(data), hashlib.sha256(data).hexdigest())
+          for i in range(0, len(data), 3000):
+              print("PNG_export", i, base64.b64encode(data[i:i+3000]).decode("ascii"))

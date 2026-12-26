@@ -538,7 +538,7 @@ class PPTExporter:
         except Exception as e:
             print(f"设置字符间距失败: {e}")
 
-    def save(self, output_path: str):
+    def save(self, output_path: str, *, overwrite=True):
         """
         保存PPT文件
 
@@ -558,8 +558,17 @@ class PPTExporter:
                 temp_path = temp.name
                 self.prs.save(temp)
             # The file must be closed before replacement on Windows.
-            os.replace(temp_path, output_path)
-            temp_path = None
+            if overwrite:
+                os.replace(temp_path, output_path)
+                temp_path = None
+            elif os.name == "nt":
+                # Windows rename fails if another job created the destination.
+                os.rename(temp_path, output_path)
+                temp_path = None
+            else:
+                # A POSIX rename would overwrite an existing file. Publish the
+                # completed file atomically, then unlink its temporary name.
+                os.link(temp_path, output_path)
             return True
         except Exception as e:
             self.save_error = e

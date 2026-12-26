@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 
@@ -61,12 +62,38 @@ def _fill(path, boxes):
     return Path(worker.results[0][1]).read_bytes()
 
 
-def convert(source, mode="auto", *, output=None, clean=True, include_text=False):
+def _page_indices(spec, count):
+    """One-based inclusive ranges. Validate bounds before expanding a range."""
+    if spec is None:
+        return range(count)
+    indices = []
+    previous = 0
+    for part in spec.split(","):
+        match = re.fullmatch(r"([0-9]+)(?:-([0-9]+))?", part.strip())
+        if not match:
+            raise ValueError("Expected page numbers or ranges, e.g. --pages 1,3-5")
+        first = int(match[1])
+        last = int(match[2] or match[1])
+        if not previous < first <= last <= count:
+            raise ValueError(f"Select increasing, non-overlapping pages within 1-{count}")
+        indices.extend(range(first - 1, last))
+        previous = last
+    return indices
+
+
+def _render_size(page):
+    # Use the same outward rounding as get_pixmap, including fractional PDF sizes.
+    bounds = (page.rect * fitz.Matrix(2, 2)).irect
+    return bounds.width, bounds.height
+
+
+def convert(source, mode="auto", *, output=None, clean=True, include_text=False,
+            pages=None, overwrite=True):
     """Accept a PDF or a single image. No graphical dialogs or remote cleaner."""
     source = Path(source)
     if source.suffix.casefold() not in {".pdf", ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}:
         raise ValueError("Expected PDF or a supported image")
-    if mode not in {"auto", "ocr", "native"}:
+    if mode not in {"auto", "ocr", "native", "hybrid"}:
         raise ValueError("Unknown conversion mode")
     if output is not None and not hasattr(output, "write"):
         output = Path(output)
@@ -82,11 +109,13 @@ def convert(source, mode="auto", *, output=None, clean=True, include_text=False)
             doc = stack.enter_context(fitz.open(str(source)))
             if doc.needs_pass:
                 raise ValueError("Password-protected PDF")
-            sizes = [(round(p.rect.width * 2), round(p.rect.height * 2)) for p in doc]
+            indices = _page_indices(pages, doc.page_count)
+            sizes = [_render_size(doc[index]) for index in indices]
         else:
             with Image.open(source) as image:
                 if getattr(image, "n_frames", 1) != 1:
                     raise ValueError("Multi-frame images are not supported. Convert to PDF or split first.")
+                indices = _page_indices(pages, 1)
                 sizes = [image.size]
         if not sizes:
             raise ValueError("No pages")
@@ -94,15 +123,20 @@ def convert(source, mode="auto", *, output=None, clean=True, include_text=False)
             scaled = [PPTExporter._scale_to_ppt_limit(*size) for size in sizes]
             exporter = PPTExporter(slide_size_px=(max(s[0] for s in scaled), max(s[1] for s in scaled)))
 
-        for index, size in enumerate(sizes):
+        for index, size in zip(indices, sizes):
             page = doc[index] if is_pdf else None
             spans = pdf_boxes(page) if is_pdf else []
-            use_ocr = mode == "ocr" or (mode == "auto" and not spans)
+            # A genuinely empty page needs neither a model nor a temporary image.
+            blank = (is_pdf and not spans and mode in {"auto", "hybrid"}
+                     and not page.get_contents() and not page.first_annot and not page.first_widget)
+            mixed = (mode == "hybrid" and bool(spans) and any(
+                page.rect.intersects(info["bbox"]) for info in page.get_image_info()))
+            use_ocr = mode == "ocr" or mixed or (not spans and not blank and mode != "native")
             if mode == "native" and not spans:
                 raise ValueError(f"Page {index + 1} has no supported text. Use auto or ocr.")
             if output is not None or use_ocr:
                 if is_pdf:
-                    if not use_ocr:
+                    if spans and (not use_ocr or mixed):
                         data = native_background(page, spans)
                     else:
                         pix = page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
@@ -129,15 +163,20 @@ def convert(source, mode="auto", *, output=None, clean=True, include_text=False)
                         app = QApplication.instance() or QApplication([])
                         from ocr_engine import OCREngine
                         engine = OCREngine(use_gpu=False)
-                    boxes = _ocr(path, spans, engine)
-                    if clean and boxes and output is not None:
-                        data = _fill(path, boxes)
+                    # On mixed pages the PDF lettering has already been removed.
+                    # Never re-estimate its styles or apply solid fill to those areas.
+                    recognized = _ocr(path, [] if mixed else spans, engine)
+                    boxes = spans + recognized if mixed else recognized
+                    if clean and recognized and output is not None:
+                        data = _fill(path, recognized)
 
-            entry = {"page": index + 1, "method": "ocr" if use_ocr else "native",
-                     "boxes": len(boxes)}
+            method = "blank" if blank else "hybrid" if mixed else "ocr" if use_ocr else "native"
+            entry = {"page": index + 1, "method": method, "boxes": len(boxes)}
             if output is not None:
-                entry["background"] = ("native" if not use_ocr else
-                                       "fill" if clean and boxes else "original")
+                background = "original" if blank or method == "ocr" else "native"
+                if use_ocr and clean and recognized:
+                    background = "native+fill" if mixed else "fill"
+                entry["background"] = background
             if include_text:
                 entry["items"] = [{k: v for k, v in b.items() if k != "bbox"} for b in boxes]
             report["pages"].append(entry)
@@ -146,7 +185,7 @@ def convert(source, mode="auto", *, output=None, clean=True, include_text=False)
                 scale = PPTExporter._scale_to_ppt_limit(*size)[2]
                 slide_boxes = [dict(b, font_size=max(1, round(b["font_size"] * scale, 2))) for b in boxes]
                 exporter.add_image_with_text_boxes(io.BytesIO(data), slide_boxes)
-        if output is not None and not exporter.save(output):
+        if output is not None and not exporter.save(output, overwrite=overwrite):
             raise exporter.save_error
     return report
 
@@ -161,7 +200,8 @@ def main(argv=None):
     parser = JsonParser(description=__doc__)
     parser.add_argument("input", type=Path)
     parser.add_argument("-o", "--output", type=Path, help="PPTX destination. Omit for inspection.")
-    parser.add_argument("--mode", choices=("auto", "native", "ocr"), default="auto")
+    parser.add_argument("--mode", choices=("auto", "native", "ocr", "hybrid"), default="auto")
+    parser.add_argument("--pages", help="Increasing source page numbers and ranges, e.g. 1,3-5")
     parser.add_argument("--text", action="store_true", help="Include editable text and style in JSON")
     background = parser.add_mutually_exclusive_group()
     background.add_argument("--clean", action="store_true", help="Local solid fill for OCR pages (default)")
@@ -178,7 +218,8 @@ def main(argv=None):
                 raise FileExistsError("Output exists. Use --overwrite to replace it.")
         with contextlib.redirect_stdout(sys.stderr):
             result = convert(args.input, args.mode, output=args.output,
-                             clean=not args.keep_image, include_text=args.text)
+                             clean=not args.keep_image, include_text=args.text,
+                             pages=args.pages, overwrite=args.overwrite)
         print(json.dumps({"ok": True, **result}, ensure_ascii=True))
         return 0
     except Exception as exc:

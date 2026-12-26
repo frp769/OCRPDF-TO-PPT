@@ -225,6 +225,33 @@ def _reference_font(name, pixels=48):
     except (KeyError, OSError):
         return None
 
+
+def _all_text_selected(page, boxes, zoom):
+    """Allow one redaction only for complete pages with no interactive content."""
+    import fitz
+    if len(boxes) < 8 or page.first_annot or page.first_widget or page.get_links():
+        return False
+    # A subset, rotated line or unrecognized glyph must remain in the image.
+    flags = fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES
+    expected = []
+    for block in page.get_text("dict", flags=flags)["blocks"]:
+        for line in block.get("lines", ()):
+            for span in line["spans"]:
+                if not span["text"].strip():
+                    continue
+                x, y, r, b = (round(value * zoom) for value in span["bbox"])
+                expected.append((span["text"], [x, y, r - x, b - y]))
+    if expected != [(box.get("text"), box["rect"]) for box in boxes]:
+        return False
+    # The dictionary extractor can omit clipped glyphs or synthesize spaces.
+    # Check actual drawing commands too, ignoring whitespace only.
+    drawn = [char[0] for span in page.get_texttrace() for char in span["chars"]]
+    if any(not 0 <= value <= 0x10FFFF for value in drawn):
+        return False
+    selected = "".join(text for text, _ in expected)
+    return [n for n in drawn if not chr(n).isspace()] == [ord(c) for c in selected if not c.isspace()]
+
+
 def native_background(page, boxes, zoom=2.0):
     """Render a temporary copy without the selected text. Never edit the user's PDF."""
     import fitz
@@ -237,11 +264,16 @@ def native_background(page, boxes, zoom=2.0):
         # Never apply pre-existing redaction annotations in the source document.
         for annot in list(copy.annots(types=[fitz.PDF_ANNOT_REDACT])):
             copy.delete_annot(annot)
-        for box in boxes:
-            x, y, w, h = box["rect"]
-            # A narrow strip through the glyphs avoids touching neighboring lines.
-            strip = fitz.Rect((x + .1) / zoom, (y + h * .42) / zoom,
-                              (x + w - .1) / zoom, (y + h * .58) / zoom)
-            copy.add_redact_annot(strip, fill=False, cross_out=False)
+        # MuPDF checks all marked regions per glyph. Hundreds of individual
+        # annotations also make adding the next one increasingly expensive.
+        if _all_text_selected(page, boxes, zoom):
+            copy.add_redact_annot(copy.rect, fill=False, cross_out=False)
+        else:
+            for box in boxes:
+                x, y, w, h = box["rect"]
+                # A narrow strip through the glyphs avoids touching neighboring lines.
+                strip = fitz.Rect((x + .1) / zoom, (y + h * .42) / zoom,
+                                  (x + w - .1) / zoom, (y + h * .58) / zoom)
+                copy.add_redact_annot(strip, fill=False, cross_out=False)
         copy.apply_redactions(images=0, graphics=0, text=0)
         return copy.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False).tobytes("png")

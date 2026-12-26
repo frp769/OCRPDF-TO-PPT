@@ -1,0 +1,42 @@
+name: PowerOCR regression tests
+
+on:
+  pull_request:
+    paths:
+      - '**.py'
+      - 'requirements*.txt'
+      - '.github/workflows/regression.yml'
+  push:
+    branches: [main]
+    paths:
+      - '**.py'
+      - 'requirements*.txt'
+      - '.github/workflows/regression.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PYTHONUTF8: '1'
+      PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK: 'True'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install locked GUI and conversion dependencies without model downloads
+        shell: pwsh
+        run: |
+          $deps = Get-Content requirements-lock-win10.txt | Where-Object {
+            $_ -match '^(numpy|opencv-contrib-python|pillow|pymupdf|PySide6|python-pptx|QtAwesome|requests)=='
+          }
+          python -m pip install --only-binary=:all: @deps
+      - name: Run synthetic editor, PDF and Agent tests
+        run: python -m unittest discover -s tests -v

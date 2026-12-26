@@ -62,12 +62,19 @@ def render(doc_path, png, scale=1.5):
 
 
 def capture_editor(source, directory):
-    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    if sys.platform != "win32":
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication, QFileDialog
+    from PySide6.QtGui import QFontDatabase
     import main
 
     app = QApplication.instance() or QApplication([])
-    with patch.object(main.PPTCloneApp, "load_settings", return_value={"ui_lang": "zh"}), \
+    families = QFontDatabase.families()
+    if sys.platform == "win32" and "Arial" not in families:
+        raise RuntimeError("No Arial available. Use the Windows Qt platform to capture real fonts.")
+    language = "zh" if "Microsoft YaHei" in families else "en"
+    print("Editor language:", language)
+    with patch.object(main.PPTCloneApp, "load_settings", return_value={"ui_lang": language}), \
             patch.object(main.PPTCloneApp, "save_settings"), patch("main.QMessageBox") as dialogs, \
             patch.object(QFileDialog, "getOpenFileNames", return_value=([str(source)], "")):
         window = main.PPTCloneApp()

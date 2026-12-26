@@ -238,11 +238,12 @@ class PPTExporter:
             text_frame.auto_size = MSO_AUTO_SIZE.NONE  # 禁用"根据文本自动调整形状大小"
             text_frame.text = str(text)  # 确保是字符串
             text_frame.word_wrap = False  # 禁用自动换行，保持单行
-            text_frame.margin_left = Pt(1)
-            text_frame.margin_right = Pt(1)
-            text_frame.margin_top = Pt(1)
-            text_frame.margin_bottom = Pt(1)
-            text_frame.vertical_anchor = MSO_ANCHOR.TOP  # 顶部对齐，不使用垂直居中
+            inset = item.get("ink_inset", 0) if item.get("align", "left") == "left" else 0
+            text_frame.margin_left = int(min(w / 2, inset * content_scale) * pixels_to_emu)
+            text_frame.margin_right = Pt(0)
+            text_frame.margin_top = Pt(0)
+            text_frame.margin_bottom = Pt(0)
+            text_frame.vertical_anchor = MSO_ANCHOR.MIDDLE if item.get("style_source") else MSO_ANCHOR.TOP
 
             align = str(item.get("align") or "left").lower()
             alignment = {"center": PP_ALIGN.CENTER, "right": PP_ALIGN.RIGHT}.get(align, PP_ALIGN.LEFT)
@@ -253,7 +254,7 @@ class PPTExporter:
             if isinstance(item, dict):
                 fs = item.get("font_size")
                 try:
-                    font_size = int(fs) if fs is not None else None
+                    font_size = float(fs) if fs is not None else None
                 except Exception:
                     font_size = None
             if font_size is None:
@@ -262,7 +263,7 @@ class PPTExporter:
                 calculated_size = self.fit_font_size(text, w, h, padding_x=2, padding_y=2)
                 font_size = int(calculated_size * 0.70)
             elif layout["layout_scale"] != 1.0:
-                font_size = max(1, int(round(float(font_size) * float(layout["layout_scale"]))))
+                font_size = max(1, round(float(font_size) * float(layout["layout_scale"]), 2))
             family = str(item.get("font_family") or "微软雅黑")
             color = item.get("text_color")
             rgb = RGBColor(0, 0, 0)
@@ -276,10 +277,13 @@ class PPTExporter:
             # on all of them, including a:ea for East Asian text alongside a:latin.
             for paragraph in text_frame.paragraphs:
                 paragraph.alignment = alignment
+                paragraph.space_before = paragraph.space_after = Pt(0)
+                paragraph.line_spacing = 1.0
                 font = paragraph.font
-                font.size = Pt(int(font_size))
+                font.size = Pt(round(float(font_size), 2))
                 font.name = family
                 font.bold = bool(item.get("bold", False))
+                font.italic = bool(item.get("italic", False))
                 font.color.rgb = rgb
                 latin = font._element.find(qn("a:latin"))
                 latin.addnext(latin.makeelement(qn("a:ea"), {"typeface": family}))
@@ -549,6 +553,7 @@ class PPTExporter:
                 return True
             # Keep the previous file intact on write errors or a Windows sharing violation.
             directory = os.path.dirname(os.path.abspath(output_path))
+            os.makedirs(directory, exist_ok=True)
             with tempfile.NamedTemporaryFile(dir=directory, suffix=".pptx", delete=False) as temp:
                 temp_path = temp.name
                 self.prs.save(temp)

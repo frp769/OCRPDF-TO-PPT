@@ -8,9 +8,15 @@ Daily use does not require a console. After installing the dependencies, double-
 
 ![Current PowerOCR main window](docs/images/main-window.png)
 
+## Choose a conversion path
+
+- For text PDFs, drop the document into the window and choose **PDF Text**. This separates horizontal text from its background on a temporary copy and skips pages with edits, selections or cleaning results. Undo restores the previous state.
+- For scans and images, use OCR, check the estimated font, fractional point size, color, bold and italic in the inspector, then clean and export.
+- For unattended processing, see the [agent.py CLI guide](docs/agent.md). It supports JSON inspection and editable PPTX output.
+
 ## Highlights
 
-- Ribbon interface organized into Home, View, and Settings tabs.
+- Ribbon interface organized into Home, Edit, View, and Settings tabs.
 - Multi-page workflow with image/PDF import, blank slides, duplication, ordering, and thumbnail navigation.
 - OCR for the current page or all pages, with an optional ROI for targeted processing.
 - Editable boxes with move, resize, text editing, font size, color, bold, alignment, background color, and opacity controls.
@@ -28,11 +34,14 @@ The View tab contains text-background, color-picking, opacity, and PowerPoint pr
   <img src="docs/images/settings-tab.png" alt="Settings tab" width="49%">
 </p>
 
-### Home
+### Edit
 
 - Clipboard: paste text boxes or images.
 - Slides: new blank slide, duplicate, delete, move up, and move down.
-- Import: images, PDFs, and text boxes.
+
+### Home
+
+- Extract PDF text or import images, PDFs, and text boxes.
 - OCR: current page or all pages.
 - Export: create a PPTX file.
 - ROI: select or clear a processing region.
@@ -91,7 +100,9 @@ PaddleOCR/PaddleX may download models the first time OCR is used. Models remain 
 - PDF pages are rendered as images and added to the thumbnail list on the left.
 - You can also create blank slides, duplicate the current slide, delete slides, and change their order.
 
-### 2. Run OCR
+### 2. Extract PDF text or run OCR
+
+For text PDFs, start with PDF Text. The resulting slides are ready for editing and export. Run OCR separately on scanned pages.
 
 - OCR Current recognizes only the active page (`Ctrl+Enter`).
 - OCR All processes every page (`Ctrl+R`).

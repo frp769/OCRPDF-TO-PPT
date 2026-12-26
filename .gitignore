@@ -16,6 +16,7 @@ htmlcov/
 
 # Runtime state and user-specific configuration
 settings.json
+settings.json.bak
 logs/
 *.log
 _runtime_cache/

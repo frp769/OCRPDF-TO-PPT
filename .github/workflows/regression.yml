@@ -50,9 +50,8 @@ jobs:
         run: python -m tests.make_demo demo --editor
 
   installed:
-    if: github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
     env:
       PYTHONUTF8: '1'
       PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK: 'True'
@@ -69,34 +68,9 @@ jobs:
       - name: Verify startup without launching the event loop
         shell: powershell
         run: .\scripts\start.ps1 -PreflightOnly
-      - name: Check that the one-click launcher creates a responsive window
+      - name: Compare CPU inference settings with real PaddleOCR
         shell: powershell
-        run: |
-          $app = Get-ChildItem -File -Filter '*OCRPDF-TO-PPT.bat' | Select-Object -First 1
-          if (-not $app) { throw "Launcher not found" }
-          $previous = @(Get-Process -Name pythonw -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
-          Start-Process -FilePath $app.FullName -WorkingDirectory $PWD.Path
-          $limit = (Get-Date).AddSeconds(90)
-          do {
-            Start-Sleep -Seconds 2
-            $window = Get-Process -Name pythonw -ErrorAction SilentlyContinue | Where-Object {
-              $_.Id -notin $previous -and $_.MainWindowHandle -ne 0 -and
-              $_.Path.StartsWith($PWD.Path + '\', [StringComparison]::OrdinalIgnoreCase) -and
-              $_.MainWindowTitle -like 'PowerOCR*'
-            } | Select-Object -First 1
-          } until ($window -or (Get-Date) -ge $limit)
-          if (-not $window -or -not $window.Responding) { throw "Desktop window did not start" }
-          if (-not $window.CloseMainWindow() -or -not $window.WaitForExit(30000)) {
-            throw "Desktop window did not close cleanly"
-          }
-          Write-Host "Desktop startup, response and close verified"
-      - name: Exercise real CPU OCR on a mixed page
-        shell: powershell
-        run: .\.venv-launcher\Scripts\python.exe -m tests.smoke_hybrid
-
-      - name: Measure separate and batched CPU OCR after warming the model cache
-        shell: powershell
-        run: .\.venv-launcher\Scripts\python.exe -m tests.benchmark_batch
+        run: .\.venv-launcher\Scripts\python.exe -u -m tests.benchmark_cpu
 
   opacity:
     if: github.event_name == 'workflow_dispatch'

@@ -28,12 +28,13 @@
 
 ## 让 Agent 使用
 
-安装完成后，在项目目录用 PowerShell 执行。第一条只检查文件，第二条只导出第 1、3、4、5 页。请按实际页数调整。
+安装完成后，在项目目录用 PowerShell 执行。第一条只检查文件，第二条只导出第 1、3、4、5 页。请按实际页数调整。第三条在同一进程内复用 OCR 模型，分别生成两份 PPTX。
 
 ```powershell
 $python = ".\.venv-launcher\Scripts\python.exe"
 & $python .\agent.py ".\样本.pdf"
 & $python .\agent.py ".\样本.pdf" --mode hybrid --pages 1,3-5 -o ".\结果.pptx"
+& $python .\agent.py --batch ".\样本.pdf" ".\照片.png" --output-dir ".\导出"
 ```
 
 标准输出是 JSON，默认省略正文，添加 `--text` 可获取文字和样式。已有文件默认不会被覆盖。首次 OCR 可能下载模型，Agent 使用本地 CPU 与单色填充。[命令、返回值和错误处理](docs/agent.md)
@@ -264,6 +265,8 @@ OCRPDF-TO-PPT/
 .\.venv-launcher\Scripts\python.exe scripts\preflight.py
 .\.venv-launcher\Scripts\python.exe -m unittest discover -s tests -v
 ```
+
+[Windows 回归工作流](.github/workflows/regression.yml) 默认测试编辑器、Agent 和合成样本，不下载模型。若要复测安装、BAT 启动、真实 OCR、批处理耗时和独立渲染，可以在 GitHub Actions 手动运行 **PowerOCR regression tests**。额外任务会在临时运行环境下载依赖、模型和 LibreOffice。
 
 ## 实测与限制
 

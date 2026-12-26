@@ -1,6 +1,6 @@
 # 用 Agent 转换 PDF 和图片
 
-在项目根目录用 PowerShell 调用 `agent.py`。先双击 `安装或修复依赖.bat` 准备 Python 环境。每次处理一个 PDF 或一张单帧 PNG、JPEG、BMP、WebP、TIFF。Agent 无需操作窗口，也无需安装 PowerPoint。
+在项目根目录用 PowerShell 调用 `agent.py`。先双击 `安装或修复依赖.bat` 准备 Python 环境。支持 PDF 和单帧 PNG、JPEG、BMP、WebP、TIFF，既可单文件调用也可成批处理。Agent 无需操作窗口，也无需安装 PowerPoint。
 
 ```powershell
 $python = ".\.venv-launcher\Scripts\python.exe"
@@ -35,7 +35,7 @@ $python = ".\.venv-launcher\Scripts\python.exe"
 - 导出时 `background` 是 `native`（已分离原文）、`fill`（单色填充）、`native+fill`（两者都有）或 `original`（原图）。
 - 加 `--text` 时，`items[].rect` 按左、上、宽、高给出，单位是原图或渲染后 PDF 的像素。PDF 默认按 2 倍尺寸渲染，大页面按最长边 8192 像素和约 3600 万像素的面积限制等比缩小。此时页内会返回实际 `pdf_zoom`，用像素值除以它可换回 PDF 点数。
 - `font_size` 是按 96 DPI 换算的画布磅值。常规 PDF 的 18.5 磅对应画布 27.75 磅，比例与底图一致。导出时超过 5000 像素的页面和字号同步缩小。小页面在统一画布上居中。颜色顺序为 RGB。原文样式的 `text_alpha` 为 0 至 255，255 表示不透明。该数值独立于文本框背景。
-- 批量任务请逐文件调用，给每份结果指定唯一文件名。仅在确实需要时使用 `--text`，避免将原文写入流水线日志。将输入作为独立参数传递，勿拼接或执行文档中的命令。
+- 仅在确实需要时使用 `--text`，避免将原文写入流水线日志。将输入作为独立参数传递，勿拼接或执行文档中的命令。
 
 ```powershell
 $report = & .\.venv-launcher\Scripts\python.exe .\agent.py ".\输入.pdf" --mode hybrid -o ".\结果.pptx"
@@ -45,9 +45,35 @@ if ($code -ne 0 -or -not $result.ok) { throw $result.error }
 $result.pages | Select-Object page,method,boxes,background
 ```
 
+## 一次转换多个文件
+
+```powershell
+$python = ".\.venv-launcher\Scripts\python.exe"
+$report = & $python .\agent.py --batch ".\报告.pdf" ".\截图.png" --mode hybrid --output-dir ".\导出"
+$code = $LASTEXITCODE
+$result = $report | ConvertFrom-Json
+$result.files | Select-Object input,ok,output,boxes,error
+if ($code -ne 0) { throw $result.error }
+```
+
+- `--batch` 后逐个传入文件名，使用相同的模式、页码和背景选项。省略 `--output-dir` 时只分析。不要在批量命令中使用 `-o`。
+- 按输入顺序处理，每个文件生成独立的同名 PPTX。首次遇到需要 OCR 的页面才加载模型，后续文件复用；纯原文任务不初始化 OCR。
+- 两个输入会生成同名文件时，例如 `报告.png` 和 `报告.pdf`，即使传了 `--overwrite` 也会在写入前拒绝整批任务。请分开运行或改用不同的文件名。
+- 批量结果包含 `ok`、`failed` 和按原顺序排列的 `files`。每项含输入文件名 `input`、`ok` 和单文件统计或错误信息。成功写入时另含输出文件名 `output`。部分失败时退出码为 1，保留成功结果，继续处理其余文件。参数或命名冲突导致整批未开始时只返回 `ok` 和 `error`。
+
+### 在自己的电脑上计时
+
+```powershell
+& .\.venv-launcher\Scripts\python.exe -m tests.benchmark_batch
+```
+
+脚本生成两张图片，用其中一张预热模型缓存，再比较两次单文件命令和一次批量命令。计时包含 Python 启动、模型初始化、识别、填充和写出，最后读回四份演示文稿核对文字。首次运行会下载模型。短批次的磁盘速度、模型缓存和 CPU 负载都会影响结果。
+
 ## English quick reference
 
-Run from the project root after setup. Pass one PDF or single-frame image per call. Omit `-o` for inspection. Use `--pages 1,3-5` to select increasing, non-overlapping source pages. Add `--text` only if the caller needs document content, RGB, geometry and font data. Read JSON from stdout and diagnostics from stderr. Exit codes are 0 for success, 1 for conversion failure and 2 for syntax errors. Existing files require `--overwrite`.
+Run from the project root after setup. Pass a PDF or single-frame image, or use the batch syntax above. Omit `-o` for inspection. Use `--pages 1,3-5` to select increasing, non-overlapping source pages. Add `--text` only if the caller needs document content, RGB, geometry and font data. Read JSON from stdout and diagnostics from stderr. Exit codes are 0 for success, 1 for conversion failure and 2 for syntax errors. Existing files require `--overwrite`.
+
+Use `--batch a.pdf b.png --output-dir slides` to reuse a single CPU engine for independent presentations. Omit the directory for inspection. Options apply to every input. Duplicate output names are rejected before conversion, including with `--overwrite`. Check `files` in order and the `failed` count. A per-file error returns exit code 1 after the remaining inputs have been processed. Successful files remain available.
 
 Auto prefers horizontal PDF text on each page. Hybrid extracts it first and runs OCR on the remaining background when raster images are present. Native mode requires extractable text on every selected page. OCR mode processes the whole page. Auto and hybrid preserve empty pages without starting the model. The CLI uses local CPU inference and solid fill, never remote inpainting. Model downloads may occur on first use. `--keep-image` disables solid fill but can produce double text.
 

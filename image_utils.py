@@ -3,6 +3,16 @@ import os
 import re
 
 
+def ocr_image_size(width, height):
+    """Keep detail on scans without upscaling a thin strip into a huge bitmap."""
+    if width < 1 or height < 1:
+        raise ValueError("Invalid OCR image dimensions")
+    target_height = max(1600, min(height, 2400))
+    if width * target_height > 8192 * height:
+        return 8192, max(1, 8192 * height // width)
+    return max(1, width * target_height // height), target_height
+
+
 def _load_cv2_numpy():
     import cv2
     import numpy as np

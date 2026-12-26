@@ -1,0 +1,74 @@
+name: PowerOCR regression tests
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '**.py'
+      - '**.pyw'
+      - 'scripts/*.ps1'
+      - 'requirements*.txt'
+      - '.github/workflows/regression.yml'
+  push:
+    branches: [main]
+    paths:
+      - '**.py'
+      - '**.pyw'
+      - 'scripts/*.ps1'
+      - 'requirements*.txt'
+      - '.github/workflows/regression.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      QT_QPA_PLATFORM: windows
+      PYTHONUTF8: '1'
+      PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK: 'True'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - name: Install locked GUI and conversion dependencies without model downloads
+        shell: pwsh
+        run: |
+          $deps = Get-Content requirements-lock-win10.txt | Where-Object {
+            $_ -match '^(numpy|opencv-contrib-python|pillow|pymupdf|PySide6|python-pptx|QtAwesome|requests)=='
+          }
+          python -m pip install --only-binary=:all: @deps
+      - name: Run synthetic editor, PDF and Agent tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Check the synthetic demo in the desktop editor
+        run: python -m tests.make_demo demo --editor
+
+  installed:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      PYTHONUTF8: '1'
+      PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK: 'True'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - name: Install the desktop runtime and locked dependencies
+        shell: powershell
+        run: .\scripts\setup.ps1
+      - name: Verify startup without launching the event loop
+        shell: powershell
+        run: .\scripts\start.ps1 -PreflightOnly
+      - name: Exercise real CPU OCR on a mixed page
+        shell: powershell
+        run: .\.venv-launcher\Scripts\python.exe -m tests.smoke_hybrid

@@ -176,11 +176,15 @@ class OCREngine:
                 return []
 
             page_result = result[0]
-            dt_polys = page_result.get("dt_polys", [])
+            # PaddleX filters rec_polys and rec_texts together by recognition score.
+            # dt_polys still includes detections that did not pass that filter.
+            polygons = page_result.get("rec_polys")
+            if polygons is None or len(polygons) == 0:
+                polygons = page_result.get("dt_polys", [])
             rec_texts = page_result.get("rec_texts", [])
             rec_scores = page_result.get("rec_scores", [])
 
-            for idx, (poly, text) in enumerate(zip(dt_polys, rec_texts)):
+            for idx, (poly, text) in enumerate(zip(polygons, rec_texts)):
                 try:
                     # poly 是四点坐标列表
                     points = np.array(poly)
@@ -197,8 +201,6 @@ class OCREngine:
                         'confidence': float(confidence),
                         'rect': (x, y, w, h)
                     })
-
-                    print(f"  [{idx+1}] {text} ({confidence:.2f})")
 
                 except Exception as e:
                     print(f"  [!] 解析第 {idx+1} 个文本框失败: {e}")
@@ -231,8 +233,6 @@ class OCREngine:
                         'confidence': confidence,
                         'rect': (x, y, w, h)
                     })
-
-                    print(f"  [{idx+1}] {text} ({confidence:.2f})")
 
                 except Exception as e:
                     print(f"  [!] 解析第 {idx+1} 个文本框失败: {e}")

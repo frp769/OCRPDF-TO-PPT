@@ -7,6 +7,7 @@ from pptx.enum.text import PP_ALIGN, MSO_ANCHOR, MSO_AUTO_SIZE
 from pptx.dml.color import RGBColor
 from pptx.oxml.ns import qn
 import os
+import tempfile
 from PIL import Image, ImageDraw, ImageFont
 
 
@@ -15,6 +16,7 @@ class PPTExporter:
 
     # 96 DPI: 1px = 914400 / 96 = 9525 EMU
     PIXELS_TO_EMU = 9525
+    MIN_PPT_PIXELS = 96  # python-pptx requires at least one inch per dimension
     MAX_PPT_PIXELS = 5000
 
     def __init__(self, text_bg_color=None, text_bg_alpha=200, slide_size_px=None, allow_upscale=False):
@@ -28,6 +30,7 @@ class PPTExporter:
             allow_upscale: 当图片小于固定幻灯片尺寸时，是否放大填充。
         """
         self.prs = Presentation()
+        self.save_error = None
         self.text_bg_color = text_bg_color  # 例如: (255, 255, 255) 白色
         try:
             self.text_bg_alpha = int(text_bg_alpha)
@@ -79,6 +82,8 @@ class PPTExporter:
     def _resolve_slide_layout(self, img_width, img_height):
         scaled_width, scaled_height, ppt_scale = self._scale_to_ppt_limit(img_width, img_height)
         slide_w, slide_h = self.slide_size_px or (scaled_width, scaled_height)
+        slide_w = max(self.MIN_PPT_PIXELS, slide_w)
+        slide_h = max(self.MIN_PPT_PIXELS, slide_h)
 
         layout_scale = min(float(slide_w) / float(scaled_width), float(slide_h) / float(scaled_height))
         if not self.allow_upscale:
@@ -172,17 +177,9 @@ class PPTExporter:
             text_boxes: 文本框列表，每项包含 rect, text, confidence
             title: 页面标题（不使用）
         """
-        # 创建空白页
-        blank_layout = self.prs.slide_layouts[6]  # 空白布局
-        slide = self.prs.slides.add_slide(blank_layout)
-
-        # 获取图片尺寸
-        try:
-            with Image.open(image_path) as img:
-                img_width, img_height = img.size
-        except Exception as e:
-            print(f"无法读取图片尺寸: {e}")
-            return
+        # A missing page must abort export, not silently produce a blank slide.
+        with Image.open(image_path) as img:
+            img_width, img_height = img.size
 
         pixels_to_emu = self.PIXELS_TO_EMU
         layout = self._resolve_slide_layout(img_width, img_height)
@@ -199,17 +196,11 @@ class PPTExporter:
         ppt_img_width = int(layout["image_width"] * pixels_to_emu)
         ppt_img_height = int(layout["image_height"] * pixels_to_emu)
 
-        # 添加图片
-        try:
-            slide.shapes.add_picture(
-                image_path,
-                img_left, img_top,
-                width=ppt_img_width,
-                height=ppt_img_height
-            )
-        except Exception as e:
-            print(f"添加图片失败: {e}")
-            return
+        slide = self.prs.slides.add_slide(self.prs.slide_layouts[6])
+        # Use a single shapes proxy: python-pptx can then allocate IDs incrementally.
+        shapes = slide.shapes
+        shapes.turbo_add_enabled = True
+        shapes.add_picture(image_path, img_left, img_top, width=ppt_img_width, height=ppt_img_height)
 
         # 添加可编辑的文本框
         for item in text_boxes:
@@ -228,13 +219,6 @@ class PPTExporter:
 
             text = item.get('text', "")
 
-            # 调试：打印文本内容
-            print(f"  添加文本框: {text} (位置: {x}, {y}, 大小: {w}x{h})")
-
-            # OCR 可能会出现 0/负数宽高，跳过避免生成异常或巨大文本框
-            if w <= 0 or h <= 0:
-                continue
-
             ppt_x = int(x * pixels_to_emu)
             ppt_y = int(y * pixels_to_emu)
             # 使用原始宽度和高度，不增加余量
@@ -247,30 +231,22 @@ class PPTExporter:
             ppt_h = max(1, ppt_h)
 
             # 创建文本框
-            textbox = slide.shapes.add_textbox(ppt_x, ppt_y, ppt_w, ppt_h)
+            textbox = shapes.add_textbox(ppt_x, ppt_y, ppt_w, ppt_h)
             text_frame = textbox.text_frame
 
             # 设置文本
             text_frame.auto_size = MSO_AUTO_SIZE.NONE  # 禁用"根据文本自动调整形状大小"
             text_frame.text = str(text)  # 确保是字符串
             text_frame.word_wrap = False  # 禁用自动换行，保持单行
-            text_frame.margin_left = Pt(1)
-            text_frame.margin_right = Pt(1)
-            text_frame.margin_top = Pt(1)
-            text_frame.margin_bottom = Pt(1)
-            text_frame.vertical_anchor = MSO_ANCHOR.TOP  # 顶部对齐，不使用垂直居中
+            inset = item.get("ink_inset", 0) if item.get("align", "left") == "left" else 0
+            text_frame.margin_left = int(min(w / 2, inset * content_scale) * pixels_to_emu)
+            text_frame.margin_right = Pt(0)
+            text_frame.margin_top = Pt(0)
+            text_frame.margin_bottom = Pt(0)
+            text_frame.vertical_anchor = MSO_ANCHOR.MIDDLE if item.get("style_source") else MSO_ANCHOR.TOP
 
-            # 设置段落格式
-            p = text_frame.paragraphs[0]
-            # 对齐
-            align = (item.get("align") if isinstance(item, dict) else "left") or "left"
-            align = str(align).lower()
-            if align == "center":
-                p.alignment = PP_ALIGN.CENTER
-            elif align == "right":
-                p.alignment = PP_ALIGN.RIGHT
-            else:
-                p.alignment = PP_ALIGN.LEFT
+            align = str(item.get("align") or "left").lower()
+            alignment = {"center": PP_ALIGN.CENTER, "right": PP_ALIGN.RIGHT}.get(align, PP_ALIGN.LEFT)
 
             # 使用二分查找法计算最佳字体大小，确保文本完全适配在文本框内
             # 注意：这里的 w, h 已经是缩放后的像素尺寸
@@ -278,7 +254,7 @@ class PPTExporter:
             if isinstance(item, dict):
                 fs = item.get("font_size")
                 try:
-                    font_size = int(fs) if fs is not None else None
+                    font_size = float(fs) if fs is not None else None
                 except Exception:
                     font_size = None
             if font_size is None:
@@ -287,41 +263,30 @@ class PPTExporter:
                 calculated_size = self.fit_font_size(text, w, h, padding_x=2, padding_y=2)
                 font_size = int(calculated_size * 0.70)
             elif layout["layout_scale"] != 1.0:
-                font_size = max(1, int(round(float(font_size) * float(layout["layout_scale"]))))
-            p.font.size = Pt(int(font_size))
+                font_size = max(1, round(float(font_size) * float(layout["layout_scale"]), 2))
+            family = str(item.get("font_family") or "微软雅黑")
+            color = item.get("text_color")
+            rgb = RGBColor(0, 0, 0)
+            if isinstance(color, (list, tuple)) and len(color) == 3:
+                try:
+                    rgb = RGBColor(*(int(v) for v in color))
+                except (TypeError, ValueError, OverflowError):
+                    pass
 
-            print(f"    文本框尺寸: {w}x{h}px, 字体: {font_size}pt")
-
-            # 字体（默认微软雅黑）
-            family = "微软雅黑"
-            if isinstance(item, dict) and item.get("font_family"):
-                family = str(item.get("font_family"))
-            p.font.name = family
-            try:
-                from pptx.oxml.shared import OxmlElement
-                rPr = p._element.get_or_add_rPr()
-                ea = OxmlElement('a:ea')
-                ea.set('typeface', family)
-                rPr.append(ea)
-            except:
-                pass
-
-            # 加粗
-            if isinstance(item, dict):
-                p.font.bold = bool(item.get("bold", False))
-
-            # 文字颜色
-            color_rgb = (0, 0, 0)
-            if isinstance(item, dict):
-                tc = item.get("text_color", [0, 0, 0])
-                if isinstance(tc, (list, tuple)) and len(tc) == 3:
-                    try:
-                        color_rgb = (int(tc[0]), int(tc[1]), int(tc[2]))
-                    except Exception:
-                        color_rgb = (0, 0, 0)
-            p.font.color.rgb = RGBColor(*color_rgb)
-
-            print(f"    字体: {font_size}pt")
+            # Each newline creates a new paragraph. Set the default run properties
+            # on all of them, including a:ea for East Asian text alongside a:latin.
+            for paragraph in text_frame.paragraphs:
+                paragraph.alignment = alignment
+                paragraph.space_before = paragraph.space_after = Pt(0)
+                paragraph.line_spacing = 1.0
+                font = paragraph.font
+                font.size = Pt(round(float(font_size), 2))
+                font.name = family
+                font.bold = bool(item.get("bold", False))
+                font.italic = bool(item.get("italic", False))
+                font.color.rgb = rgb
+                latin = font._element.find(qn("a:latin"))
+                latin.addnext(latin.makeelement(qn("a:ea"), {"typeface": family}))
 
             # 设置文本框样式：支持每个文本框单独背景色（use_custom_bg + bg_color=[r,g,b]）
             box_bg_color = None
@@ -445,7 +410,7 @@ class PPTExporter:
         lo = min_pt
         best = min_pt
 
-        for _ in range(15):  # 增加迭代次数以获得更精确的结果
+        while lo <= hi:
             mid = (lo + hi) // 2
             if fits(mid):
                 best = mid
@@ -573,20 +538,48 @@ class PPTExporter:
         except Exception as e:
             print(f"设置字符间距失败: {e}")
 
-    def save(self, output_path: str):
+    def save(self, output_path: str, *, overwrite=True):
         """
         保存PPT文件
 
         Args:
             output_path: 输出路径
         """
+        self.save_error = None
+        temp_path = None
         try:
-            self.prs.save(output_path)
-            print(f"[OK] PPT已保存: {output_path}")
+            if hasattr(output_path, "write"):
+                self.prs.save(output_path)
+                return True
+            # Keep the previous file intact on write errors or a Windows sharing violation.
+            directory = os.path.dirname(os.path.abspath(output_path))
+            os.makedirs(directory, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=directory, suffix=".pptx", delete=False) as temp:
+                temp_path = temp.name
+                self.prs.save(temp)
+            # The file must be closed before replacement on Windows.
+            if overwrite:
+                os.replace(temp_path, output_path)
+                temp_path = None
+            elif os.name == "nt":
+                # Windows rename fails if another job created the destination.
+                os.rename(temp_path, output_path)
+                temp_path = None
+            else:
+                # A POSIX rename would overwrite an existing file. Publish the
+                # completed file atomically, then unlink its temporary name.
+                os.link(temp_path, output_path)
             return True
         except Exception as e:
+            self.save_error = e
             print(f"[X] PPT保存失败: {e}")
             return False
+        finally:
+            if temp_path is not None:
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
 
 
 # 测试代码

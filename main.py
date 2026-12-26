@@ -2,7 +2,6 @@ import sys
 import os
 import tempfile
 import copy
-import json
 import re
 import shutil
 import platform
@@ -10,7 +9,7 @@ import contextlib
 import logging
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QGridLayout,
+    QGridLayout, QFontComboBox, QDoubleSpinBox, QStackedWidget,
     QPushButton, QLabel, QListWidget, QListWidgetItem, QFileDialog,
     QMessageBox, QGraphicsView, QGraphicsScene, QGraphicsRectItem,
     QSplitter, QGraphicsTextItem, QFrame, QSlider, QToolButton,
@@ -23,21 +22,20 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import Qt, QSize, QThread, Signal, QTimer, QPointF, QPoint, QUrl, QLocale
 from PySide6.QtGui import (
-    QPixmap, QPen, QColor, QFont, QFontMetricsF, QTextOption, QImage, QIcon, QBrush, QAction, QKeySequence, QDesktopServices
+    QPixmap, QPen, QColor, QFont, QFontMetricsF, QTextOption, QImage, QImageReader,
+    QIcon, QBrush, QAction, QKeySequence, QDesktopServices
 )
 import cv2
 import numpy as np
-from image_utils import build_asset_path, imread_any, imwrite_any
+from editor import WORKSPACE_STYLE, start_page
+from style_match import fit_points, infer_raster_style, match_pdf_styles, pdf_boxes, pdf_zoom, native_background
+from image_utils import build_asset_path, imread_any, imwrite_any, ocr_image_size
+from persistence import atomic_write_json, load_json_with_backup
 
 logger = logging.getLogger(__name__)
 
 # ==================== 常量定义 ====================
 # 图像处理
-# OCR needs more detail than a screen preview.  Keep ordinary scans near their
-# native resolution, upscale small captures, and cap very large pages to avoid
-# excessive CPU/RAM use.
-OCR_MIN_IMAGE_HEIGHT = 1600
-OCR_MAX_IMAGE_HEIGHT = 2400
 
 # 字体大小
 FONT_SIZE_MIN = 6                   # 最小字号
@@ -151,19 +149,12 @@ def parse_inpaint_api_urls(value):
     - multiple URLs separated by newlines/semicolon/comma
     - a list/tuple of URLs
     """
-    if isinstance(value, (list, tuple)):
-        out = []
-        for v in value:
-            s = str(v or "").strip()
-            if s:
-                out.append(s)
-        return out
-
-    s = str(value or "").strip()
-    if not s:
-        return []
-
-    parts = [p.strip() for p in re.split(r"[;\n,]+", s) if p.strip()]
+    values = value if isinstance(value, (list, tuple)) else (value,)
+    parts = []
+    for item in values:
+        text = str(item or "").strip()
+        if text:
+            parts.extend(p.strip() for p in re.split(r"[;\n,]+", text) if p.strip())
 
     # De-dup while preserving order.
     seen = set()
@@ -175,6 +166,34 @@ def parse_inpaint_api_urls(value):
         seen.add(key)
         out.append(key)
     return out
+
+
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"}
+PDF_EXTENSIONS = {".pdf"}
+
+
+def classify_import_paths(paths):
+    """Classify dropped/imported paths while removing duplicates."""
+
+    images, pdfs, unsupported = [], [], []
+    seen = set()
+    for raw_path in paths or []:
+        try:
+            path = os.path.abspath(os.fspath(raw_path))
+        except (TypeError, ValueError):
+            continue
+        key = os.path.normcase(path)
+        if key in seen:
+            continue
+        seen.add(key)
+        extension = os.path.splitext(path)[1].lower()
+        if extension in IMAGE_EXTENSIONS:
+            images.append(path)
+        elif extension in PDF_EXTENSIONS:
+            pdfs.append(path)
+        else:
+            unsupported.append(path)
+    return images, pdfs, unsupported
 
 def _t_sys(zh: str, en: str = None) -> str:
     """Translate by system locale (used before app settings/UI language are loaded)."""
@@ -207,6 +226,20 @@ try:
 except ImportError:
     _missing_qtawesome = True
 
+
+def _safe_qta_icon(name, color="#444"):
+    """Return an icon without letting optional font installation block startup."""
+
+    global _missing_qtawesome
+    if _missing_qtawesome:
+        return QIcon()
+    try:
+        return qta.icon(name, color=color)
+    except Exception as exc:
+        logger.warning("QtAwesome icon unavailable (%s): %s", name, exc)
+        _missing_qtawesome = True
+        return QIcon()
+
 # 注意：QApplication 必须在主入口处创建，不能在依赖检查时创建
 # 否则会导致后续的 QApplication 实例无法正常使用
 
@@ -214,26 +247,17 @@ except ImportError:
 # 注意：为了让 PaddleX 缓存目录生效（PADDLE_PDX_CACHE_HOME），OCR 引擎必须在设置环境变量后再 import 初始化。
 try:
     from ppt_export import PPTExporter
-except ImportError:
-    class PPTExporter:
-        @classmethod
-        def _scale_to_ppt_limit(cls, img_width, img_height):
-            return int(img_width or 1), int(img_height or 1), 1.0
-
-        @classmethod
-        def presentation_size_for_images(cls, image_paths):
-            return 1, 1
-
-        def __init__(self, **kwargs): pass
-        def add_image_with_text_boxes(self, *args): pass
-        def save(self, path): return True
+except ImportError as exc:
+    raise RuntimeError(
+        "PPT export dependencies are unavailable. Run the dependency repair BAT file."
+    ) from exc
 
 OCREngine = None  # 延迟 import（见 ensure_ocr_engine）
 
 # ==================== 0. 样式表 (CSS) ====================
 PPT_THEME_RED = "#D24726"   # PowerPoint 品牌红
 PPT_RIBBON_BG = "#F3F3F3"   # 顶部背景浅灰
-RIGHT_PANEL_W = 280         # 右侧属性面板宽度（包含滚动条空间，避免右边缘控件被裁剪）
+RIGHT_PANEL_W = 310         # 右侧属性面板宽度（包含滚动条空间，避免右边缘控件被裁剪）
 
 GLOBAL_STYLE = f"""
     QMainWindow, QWidget {{
@@ -345,7 +369,13 @@ GLOBAL_STYLE = f"""
     QWidget#RightPanel QPushButton {{ background: #FFFFFF; border: 1px solid #D7DEE7; border-radius: 6px; padding: 7px 10px; }}
     QWidget#RightPanel QPushButton:hover {{ background: #F8FAFC; border-color: #AAB7C4; }}
     QLineEdit, QTextEdit, QComboBox {{ background: #FFFFFF; border: 1px solid #D7DEE7; border-radius: 5px; padding: 5px; }}
-    QLineEdit:focus, QTextEdit:focus, QComboBox:focus {{ border: 1px solid #E0523D; }}
+    QDoubleSpinBox {{ border: 1px solid #D7DEE7; border-radius: 5px; padding: 4px 22px 4px 4px; }}
+    QDoubleSpinBox QLineEdit {{ border: none; padding: 0; }}
+    QDoubleSpinBox:focus, QLineEdit:focus, QTextEdit:focus, QComboBox:focus {{ border: 1px solid #E0523D; }}
+    QLabel#ExportStatus {{ color: #E2ECF7; background: transparent; padding-left: 10px; }}
+    QWidget#RightPanel QLabel#StyleSource {{ color: #34516B; background: #EEF4FA; padding: 6px; border-radius: 4px; }}
+    QWidget#RightPanel QPushButton:disabled {{ color: #737F8F; background: #F5F7FA; }}
+    QWidget#RightPanel QPushButton:focus {{ border: 1px solid #146D9F; }}
     QFrame#StatusBar {{ background-color: #1F2A44; border-top: 1px solid #162037; }}
 """
 
@@ -580,9 +610,21 @@ def quantize_text_color_basic(rgb):
         return (None, None)
 
 
+_SOURCE_TYPE_FIELDS = ("font_family", "font_size", "bold", "italic", "text_color",
+                       "text_color_auto", "text_color_manual", "text_color_raw",
+                       "style_source", "ink_inset")
+
+
+def _remember_source_type(box):
+    # Retain only typography, never a second copy of OCR text, polygons or images.
+    box["_source_type"] = {k: copy.deepcopy(box[k]) for k in _SOURCE_TYPE_FIELDS if k in box}
+
+
 def normalize_box_text_color_fields(box):
     """Prefer the raw extracted text color; keep palette color only as metadata."""
     if not isinstance(box, dict):
+        return
+    if box.get("text_color_manual") or box.get("text_color_auto") is False:
         return
     raw = box.get("text_color_raw")
     if not (isinstance(raw, (list, tuple)) and len(raw) == 3):
@@ -621,10 +663,10 @@ def normalize_box_text_color_fields(box):
 def should_auto_refresh_text_color(box):
     if not isinstance(box, dict):
         return False
+    if box.get("text_color_manual") or box.get("style_source") == "pdf":
+        return False
     if "text_color_auto" in box:
         return bool(box.get("text_color_auto", False))
-    if bool(box.get("text_color_manual", False)):
-        return False
     return any(k in box for k in ("text_color_raw", "text_color_quantized", "text_color_key", "text_color_name"))
 
 
@@ -1009,6 +1051,24 @@ def _extract_color_otsu(crop):
 
 # ==================== 核心组件封装 ====================
 
+def _map_ocr_boxes(results, *, dx=0, dy=0, sx=1.0, sy=1.0):
+    """Keep editable rectangles and cleaning polygons in the same coordinate space."""
+    for box in results:
+        if not isinstance(box, dict):
+            continue
+        rect = box.get("rect")
+        if isinstance(rect, (list, tuple)) and len(rect) == 4:
+            x, y, w, h = rect
+            box["rect"] = [int(x * sx) + dx, int(y * sy) + dy,
+                           max(1, int(w * sx)), max(1, int(h * sy))]
+        if box.get("bbox") is not None:
+            try:
+                box["bbox"] = [[int(x * sx) + dx, int(y * sy) + dy] for x, y in box["bbox"]]
+            except (TypeError, ValueError, OverflowError):
+                # The cleaning code falls back to the mapped rectangle.
+                box.pop("bbox", None)
+
+
 class OCRThread(QThread):
     """OCR识别线程"""
     # (image_path, results, roi_used_or_none)；roi 用于“仅更新选区内框”合并逻辑
@@ -1046,93 +1106,46 @@ class OCRThread(QThread):
                 break
 
             scaled_path = self.scaled_images.get(img_path, img_path) or img_path
-            roi_orig = self._parse_roi((self.roi_by_image or {}).get(img_path))
-
-            # 如果设置了 ROI，就只识别选区（在缩放图上裁剪，结果坐标仍在“缩放图坐标系”里，主线程再还原到原图）。
-            if roi_orig:
-                orig_w = orig_h = None
-                try:
-                    with Image.open(img_path) as _im:
-                        orig_w, orig_h = _im.size
-                except Exception:
-                    orig_w = orig_h = None
-
-                try:
-                    x, y, w, h = [int(v) for v in roi_orig]
-                except Exception:
-                    x = y = w = h = None
-
-                if orig_w and orig_h and x is not None:
-                    # Clamp ROI to original bounds.
-                    x = max(0, min(x, orig_w - 1))
-                    y = max(0, min(y, orig_h - 1))
-                    w = max(1, min(w, orig_w - x))
-                    h = max(1, min(h, orig_h - y))
-                    roi_orig = [x, y, w, h]
-
-                try:
-                    img = _imread_any(scaled_path)
-                    if img is None:
-                        img = _imread_any(img_path)
-                        scaled_path = img_path
-                    if img is not None and x is not None:
-                        Hs, Ws = img.shape[:2]
-                        xs, ys, ws, hs = x, y, w, h
-                        if scaled_path != img_path and orig_w and orig_h:
-                            # Map ROI from original coords -> scaled coords.
-                            sx = float(Ws) / max(1.0, float(orig_w))
-                            sy = float(Hs) / max(1.0, float(orig_h))
-                            xs = int(round(float(x) * sx))
-                            ys = int(round(float(y) * sy))
-                            ws = int(round(float(w) * sx))
-                            hs = int(round(float(h) * sy))
-
-                        xs = max(0, min(int(xs), Ws - 1))
-                        ys = max(0, min(int(ys), Hs - 1))
-                        ws = max(1, min(int(ws), Ws - xs))
-                        hs = max(1, min(int(hs), Hs - ys))
-
-                        # Too small -> fallback to full image OCR (avoid accidental tiny drags).
-                        if ws >= 5 and hs >= 5:
-                            crop = img[ys : ys + hs, xs : xs + ws]
-                            out_dir = str(self.roi_temp_dir or tempfile.gettempdir())
-                            try:
-                                os.makedirs(out_dir, exist_ok=True)
-                            except Exception:
-                                pass
-                            ts = int(time.time() * 1000)
-                            crop_path = build_asset_path(
-                                out_dir,
-                                "roi_ocr",
-                                img_path,
-                                suffix=f"{ts}_{xs}_{ys}_{ws}x{hs}",
-                                ext=".png",
-                            )
-                            if not _imwrite_any(crop_path, crop):
-                                raise RuntimeError(_t_global("无法写入 ROI 临时图片", "Failed to write ROI temp image"))
-
-                            results = self.ocr_engine.recognize(crop_path) or []
-                            # Offset rects back to (scaled) full-image coordinates.
-                            for r in results:
-                                if not isinstance(r, dict):
-                                    continue
-                                rect = r.get("rect")
-                                if isinstance(rect, (list, tuple)) and len(rect) == 4:
-                                    try:
-                                        rx, ry, rw, rh = [int(v) for v in rect]
-                                        r["rect"] = [rx + xs, ry + ys, rw, rh]
-                                    except Exception:
-                                        pass
-
-                            self.finished.emit(img_path, results, roi_orig)
-                            self.progress.emit(i + 1, len(self.images))
-                            continue
-                except Exception:
-                    # Fall back to full-image OCR below.
-                    pass
+            roi = self.roi_by_image.get(img_path)
+            roi_orig = self._parse_roi(roi)
 
             try:
-                results = self.ocr_engine.recognize(scaled_path)
+                if roi is not None and roi_orig is None:
+                    raise ValueError(_t_global("选区无效", "Invalid ROI"))
+                if roi_orig:
+                    # A failed crop must never silently replace edits on the whole page.
+                    img = _imread_any(scaled_path)
+                    if img is None:
+                        raise RuntimeError(_t_global("无法读取图片", "Failed to read image"))
+                    hs, ws = img.shape[:2]
+                    orig_w, orig_h = ws, hs
+                    if scaled_path != img_path:
+                        with Image.open(img_path) as source:
+                            orig_w, orig_h = source.size
+
+                    x, y, w, h = roi_orig
+                    x = max(0, min(x, orig_w - 1))
+                    y = max(0, min(y, orig_h - 1))
+                    w = min(w, orig_w - x)
+                    h = min(h, orig_h - y)
+                    roi_orig = [x, y, w, h]
+                    sx, sy = ws / orig_w, hs / orig_h
+                    left, top = round(x * sx), round(y * sy)
+                    right, bottom = round((x + w) * sx), round((y + h) * sy)
+                    if right - left < 5 or bottom - top < 5:
+                        raise ValueError(_t_global("请扩大识别选区", "Select a larger OCR region"))
+
+                    crop_path = build_asset_path(
+                        self.roi_temp_dir or tempfile.gettempdir(), "roi_ocr", img_path,
+                        suffix=f"{time.time_ns()}_{left}_{top}", ext=".png",
+                    )
+                    if not _imwrite_any(crop_path, img[top:bottom, left:right]):
+                        raise RuntimeError(_t_global("无法写入 ROI 临时图片", "Failed to write ROI temp image"))
+                    del img
+                    results = self.ocr_engine.recognize(crop_path) or []
+                    _map_ocr_boxes(results, dx=left, dy=top)
+                else:
+                    results = self.ocr_engine.recognize(scaled_path)
             except Exception as e:
                 # Avoid "Error calling Python override of QThread::run()" and let the UI show the error.
                 try:
@@ -1140,7 +1153,7 @@ class OCRThread(QThread):
                 except Exception:
                     pass
                 break
-            self.finished.emit(img_path, results, None)
+            self.finished.emit(img_path, results, roi_orig)
             self.progress.emit(i + 1, len(self.images))
         self.all_done.emit()
 
@@ -1189,18 +1202,7 @@ class OCRRoiThread(QThread):
                 raise RuntimeError(_t_global("无法写入 ROI 临时图片", "Failed to write ROI temp image"))
 
             results = self.ocr_engine.recognize(out_path) or []
-            # Offset rects back to original coordinates
-            for r in results:
-                if not isinstance(r, dict):
-                    continue
-                rect = r.get("rect")
-                if isinstance(rect, (list, tuple)) and len(rect) == 4:
-                    try:
-                        rx, ry, rw, rh = [int(v) for v in rect]
-                        r["rect"] = [rx + x, ry + y, rw, rh]
-                    except Exception:
-                        pass
-
+            _map_ocr_boxes(results, dx=x, dy=y)
             self.finished.emit(self.image_path, results)
         except Exception as e:
             self.error.emit(str(e))
@@ -2351,15 +2353,15 @@ class RibbonSeparator(QFrame):
         self.setFrameShadow(QFrame.Plain)
         self.setLineWidth(1)
         self.setFixedWidth(1)   # 1px
-        self.setFixedHeight(108) # Match the taller, readable ribbon content.
+        self.setFixedHeight(78)
         # Fallback: paint even if the global stylesheet doesn't apply.
-        self.setStyleSheet("background-color: #C9C9C9; border: none;")
+        self.setStyleSheet("background-color: #E1E6EC; border: none;")
 
 class RibbonLargeBtn(QToolButton):
     def __init__(self, text, icon_name, color="#444"):
         super().__init__()
         self.setText(text)
-        self.setIcon(qta.icon(icon_name, color=color))
+        self.setIcon(_safe_qta_icon(icon_name, color=color))
         self.setIconSize(QSize(24, 24)) 
         self.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
         # Avoid a fixed width: labels such as "English" otherwise get clipped.
@@ -2371,11 +2373,11 @@ class RibbonSmallBtn(QToolButton):
     def __init__(self, text, icon_name):
         super().__init__()
         self.setText(text)
-        self.setIcon(qta.icon(icon_name, color="#444"))
+        self.setIcon(_safe_qta_icon(icon_name, color="#444"))
         self.setIconSize(QSize(14, 14))
         self.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-        self.setMinimumHeight(28)
-        self.setMinimumWidth(72)
+        self.setMinimumHeight(25)
+        self.setMinimumWidth(80)
         self.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
         self.setStyleSheet("font-size: 11px; text-align: left; padding: 2px 5px;")
 
@@ -2606,6 +2608,7 @@ class CustomGraphicsView(QGraphicsView):
                     factor = max_s / max(curr, 1e-6)
                 self.scale(factor, factor)
                 try:
+                    self.parent_win._auto_fit = False
                     self.parent_win._update_zoom_label()
                 except Exception as e:
                     logger.debug(f"更新缩放标签失败: {e}")
@@ -2761,73 +2764,11 @@ class CanvasTextBox(QGraphicsItemGroup):
             self.update_background()
             return
 
-        def _auto_font_pt(text: str, box_w: float, box_h: float, family: str, bold: bool) -> float:
-            """Estimate point size so the rendered text height/width matches the OCR box (scene units ~= image px).
-
-            Math idea: measure the same text at a known point size, then scale linearly:
-              pt ~= min(avail_w / w_per_pt, avail_h / h_per_pt).
-            This is much closer than a fixed `box_h * 0.6` heuristic.
-            """
-            t = (text or "").strip()
-            if not t:
-                return 12.0
-
-            # Leave a tiny padding so we don't overflow due to font metric rounding.
-            avail_w = max(1.0, float(box_w) - 2.0)
-            avail_h = max(1.0, float(box_h) - 2.0)
-
-            sample_pt = 100.0
-            f = QFont(str(family))
-            f.setBold(bool(bold))
-            f.setPointSizeF(sample_pt)
-            fm = QFontMetricsF(f)
-
-            # Multi-line: fit the widest line + total line spacing.
-            lines = [ln for ln in t.splitlines()] or [t]
-            try:
-                w100 = max(float(fm.horizontalAdvance(ln or " ")) for ln in lines)
-            except Exception:
-                w100 = float(fm.horizontalAdvance(t))
-            w100 = max(1.0, w100)
-
-            line_h100 = float(fm.lineSpacing() or fm.height() or 1.0)
-            h100 = max(1.0, line_h100 * max(1, len(lines)))
-
-            pt_w = avail_w * sample_pt / w100
-            pt_h = avail_h * sample_pt / h100
-            pt = min(pt_w, pt_h) * 0.98  # small safety factor
-            return float(max(6.0, min(pt, 600.0)))
-
-        # 字体/字号/加粗
         family = self.model.get("font_family") or "Microsoft YaHei"
-        text_for_measure = str(self.model.get("text") or "")
         fs = self.model.get("font_size")
-        try:
-            fs = int(fs) if fs is not None else None
-        except Exception:
-            fs = None
-
-        # Backward compatibility: older builds capped auto-fit at 200pt which makes big titles too small.
-        # If the stored value looks like it hit that cap, re-fit with the higher limit.
-        if fs is not None and 200 <= fs <= 205:
-            try:
-                r = self.box.rect()
-                h_pt_est = float(r.height()) * 72.0 / 96.0
-                if h_pt_est > (float(fs) + 30.0):
-                    fs = None
-                    self.model["font_size"] = None
-            except Exception:
-                pass
-        if fs is None:
-            # Prefer the same font-fitting logic used by PPT export, so canvas preview matches PPT more closely.
-            try:
-                r = self.box.rect()
-                fs = int(self.parent_win.fit_font_size_pt_like_ppt(text_for_measure, r.width(), r.height()))
-                self.model["font_size"] = int(fs)
-            except Exception:
-                r = self.box.rect()
-                fs = int(round(_auto_font_pt(text_for_measure, r.width(), r.height(), str(family), bool(self.model.get("bold", False)))))
-                self.model["font_size"] = int(fs)
+        if not fs:
+            rect = self.box.rect()
+            fs = self.parent_win.fit_box(self.model, rect.width(), rect.height())
 
         # PPT uses points (pt) at 96 DPI mapping; for the canvas we set a pixel size derived from pt so it
         # scales with the scene and stays consistent across screens.
@@ -2835,7 +2776,12 @@ class CanvasTextBox(QGraphicsItemGroup):
         font = QFont(str(family))
         font.setPixelSize(px)
         font.setBold(bool(self.model.get("bold", False)))
+        font.setItalic(bool(self.model.get("italic", False)))
         self.txt.setFont(font)
+        height = self.box.rect().height()
+        self.txt.setX(self.model.get("ink_inset", 0) if self.model.get("align", "left") == "left" else 0)
+        self.txt.setY((height - self.txt.boundingRect().height()) / 2
+                      if self.model.get("style_source") else 0)
 
         # 文字颜色
         tc = self.model.get("text_color", [0, 0, 0])
@@ -2976,11 +2922,8 @@ class CanvasTextBox(QGraphicsItemGroup):
             self.box.setRect(0, 0, new_w, new_h)
             self.txt.setTextWidth(new_w)
 
-            # 如果字号是自动（None），缩放时跟随高度变化
-            if isinstance(self.model, dict) and self.model.get("font_size") is None:
-                self.apply_style_from_model()
-            else:
-                self.update_background()
+            # Recompute the text anchor also for fixed-size, centered text.
+            self.apply_style_from_model()
 
             self._sync_model_geometry()
             event.accept()
@@ -2995,6 +2938,8 @@ class CanvasTextBox(QGraphicsItemGroup):
             self._press_pos_item = None
             self._start_pos = None
             self._start_rect = None
+            if self.parent_win.selected_box is self:
+                self.parent_win.refresh_right_panel_from_selected()
             event.accept()
             return
         super().mouseReleaseEvent(event)
@@ -3021,7 +2966,8 @@ class PPTCloneApp(QMainWindow):
         if os.path.isfile(icon_path):
             self.setWindowIcon(QIcon(icon_path))
         self.resize(1200, 760)
-        self.setStyleSheet(GLOBAL_STYLE)
+        self.setStyleSheet(GLOBAL_STYLE + WORKSPACE_STYLE)
+        self.setAcceptDrops(True)
 
         self.settings_path = os.path.join(os.path.dirname(__file__), "settings.json")
         self.settings = self.load_settings()
@@ -3034,6 +2980,8 @@ class PPTCloneApp(QMainWindow):
         self.setWindowTitle(self._t("PowerOCR 演示", "PowerOCR Presentation"))
 
         self.images = []
+        self.pdf_styles = {}
+        self.pdf_sources = {}
         self.box_data = {}
         self.current_img = None
         self.selected_box = None
@@ -3046,6 +2994,7 @@ class PPTCloneApp(QMainWindow):
         # 预览生成的临时 PPT：path -> create_ts；定时清理“足够旧且未被占用”的文件
         self._temp_preview_ppts = {}
         self.scaled_images = {}  # 存储缩放后的图片路径
+        self._ocr_scales = {}
         self.temp_dir = None     # 临时目录（缩放图片）
         # 运行期缓存目录（缩放图片/临时图层/PDF渲染/去字输出等）：默认放到项目目录，避免跑到 C 盘 Temp。
         # 注意：OCR 模型缓存（official_models）不是这里，它由 PADDLE_PDX_CACHE_HOME 控制，默认也在项目目录 model/ 下。
@@ -3086,7 +3035,6 @@ class PPTCloneApp(QMainWindow):
         self.text_bg_alpha = DEFAULT_BG_ALPHA
         self._user_set_global_bg_alpha = False
         self.eyedropper_mode = False  # 吸管模式
-        self._ppt_exporter_metrics = None  # lazy, for fit_font_size used by canvas preview
         self._show_left_panel = True
         self._show_right_panel = True
         # IOPaint variants (non-destructive): original_path -> inpainted_path
@@ -3267,23 +3215,22 @@ class PPTCloneApp(QMainWindow):
             "inpaint_remote_pad_y": 4,
         }
         try:
-            if os.path.exists(self.settings_path):
-                with open(self.settings_path, "r", encoding="utf-8") as f:
-                    data = json.load(f) or {}
-                # 兼容旧 key：ocr_model_cache_dir
-                if "ocr_paddlex_home" not in data and "ocr_model_cache_dir" in data:
-                    data["ocr_paddlex_home"] = data.get("ocr_model_cache_dir", "")
-                defaults.update({k: data.get(k, v) for k, v in defaults.items()})
-        except Exception:
-            pass
+            data, recovered = load_json_with_backup(self.settings_path)
+            if recovered:
+                logger.warning("settings.json was invalid; recovered settings from settings.json.bak")
+            # 兼容旧 key：ocr_model_cache_dir
+            if "ocr_paddlex_home" not in data and "ocr_model_cache_dir" in data:
+                data["ocr_paddlex_home"] = data.get("ocr_model_cache_dir", "")
+            defaults.update({k: data.get(k, v) for k, v in defaults.items()})
+        except Exception as exc:
+            logger.warning("加载设置失败，已使用安全默认值: %s", exc)
         return defaults
 
     def save_settings(self):
         try:
-            with open(self.settings_path, "w", encoding="utf-8") as f:
-                json.dump(self.settings, f, ensure_ascii=False, indent=2)
+            atomic_write_json(self.settings_path, self.settings)
         except Exception as e:
-            logger.warning(f"保存设置失败: {e}")
+            logger.warning("保存设置失败: %s", e)
 
     def _apply_ocr_env(self):
         # Work around a PaddlePaddle OneDNN + PIR limitation that can raise:
@@ -3674,7 +3621,7 @@ class PPTCloneApp(QMainWindow):
             lb_idx = QLabel(str(idx))
             lb_idx.setObjectName("ThumbIndex")
             lb_idx.setStyleSheet("font-size: 10px; color: #555;")
-            pix = QPixmap(self._get_display_image_path(p)).scaled(180, 100, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            pix = QPixmap(p).scaled(180, 100, Qt.KeepAspectRatio, Qt.SmoothTransformation)
             lb_img = QLabel()
             lb_img.setObjectName("ThumbImage")
             lb_img.setPixmap(pix)
@@ -3711,7 +3658,7 @@ class PPTCloneApp(QMainWindow):
                 lb_img = w.findChild(QLabel, "ThumbImage")
                 if lb_img is None:
                     continue
-                pix = QPixmap(self._get_display_image_path(p)).scaled(180, 100, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                pix = QPixmap(p).scaled(180, 100, Qt.KeepAspectRatio, Qt.SmoothTransformation)
                 lb_img.setPixmap(pix)
         except Exception:
             pass
@@ -4122,8 +4069,10 @@ class PPTCloneApp(QMainWindow):
         self.tabs = QTabWidget()
         # The old 135px cap was smaller than Qt's 154px minimum content height,
         # so labels at the bottom of the Home ribbon were visibly cut off.
-        self.tabs.setFixedHeight(190)
-        self.tabs.setStyleSheet(f"background: {PPT_RIBBON_BG};")
+        self.tabs.setFixedHeight(148)
+        self.tabs.setStyleSheet("QTabWidget::pane { background: white; } "
+                                 "QTabWidget QWidget { background: white; } "
+                                 "QToolButton:hover { background: #FDECE8; }")
 
         # Top-right corner: GitHub open-source link (always visible regardless of tab).
         try:
@@ -4136,16 +4085,16 @@ class PPTCloneApp(QMainWindow):
             btn_gh = QToolButton()
             btn_gh.setAutoRaise(True)
             try:
-                btn_gh.setIcon(qta.icon("fa5b.github", color=PPT_THEME_RED))
+                btn_gh.setIcon(_safe_qta_icon("fa5b.github", color=PPT_THEME_RED))
             except Exception:
-                btn_gh.setIcon(qta.icon("fa5s.code-branch", color=PPT_THEME_RED))
+                btn_gh.setIcon(_safe_qta_icon("fa5s.code-branch", color=PPT_THEME_RED))
             btn_gh.setIconSize(QSize(18, 18))
             btn_gh.setToolTip(url)
             btn_gh.clicked.connect(self.open_github_repo)
             cl.addWidget(btn_gh)
 
             # Show a short label; keep full URL in tooltip (and in the actual link target).
-            lb_gh = QLabel(f'<a href="{url}">{self._t("开源地址", "GitHub")}</a>')
+            lb_gh = QLabel(f'<a style="color:#465C71;text-decoration:none" href="{url}">{self._t("项目仓库", "GitHub")}</a>')
             lb_gh.setOpenExternalLinks(True)
             lb_gh.setToolTip(url)
             lb_gh.setStyleSheet("font-size: 12px; color: #0b57d0;")
@@ -4155,6 +4104,10 @@ class PPTCloneApp(QMainWindow):
         except Exception:
             pass
         
+        tab_edit = QWidget()
+        lay_edit = QHBoxLayout(tab_edit)
+        lay_edit.setContentsMargins(8, 0, 8, 0)
+        lay_edit.setSpacing(5)
         tab_home = QWidget()
         lay_home = QHBoxLayout(tab_home)
         lay_home.setContentsMargins(4, 0, 4, 0)
@@ -4187,11 +4140,9 @@ class PPTCloneApp(QMainWindow):
         grp_clip.add_widget(btn_paste)
         grp_clip.add_widget(w_small)
         
-        lay_home.addWidget(grp_clip)
-        
-        # >>>>> 插入分隔线 1 <<<<<
-        lay_home.addWidget(RibbonSeparator())
-        
+        lay_edit.addWidget(grp_clip)
+        lay_edit.addWidget(RibbonSeparator())
+
         # --- Group 2: 幻灯片 ---
         grp_layer = RibbonGroup(self._t("幻灯片", "Slides"))
         btn_layer = RibbonLargeBtn(self._t("新建空白\n图层", "New Blank\nSlide"), "fa5s.plus-square")
@@ -4217,10 +4168,9 @@ class PPTCloneApp(QMainWindow):
 
         grp_layer.add_widget(btn_layer)
         grp_layer.add_widget(w_slide_ops)
-        lay_home.addWidget(grp_layer)
-
-        # >>>>> 插入分隔线 2 <<<<<
-        lay_home.addWidget(RibbonSeparator())
+        lay_edit.addWidget(grp_layer)
+        lay_edit.addWidget(RibbonSeparator())
+        lay_edit.addStretch()
 
         # --- Group 3: 插入 ---
         grp_insert = RibbonGroup(self._t("插入", "Insert"))
@@ -4241,7 +4191,12 @@ class PPTCloneApp(QMainWindow):
         lay_home.addWidget(RibbonSeparator())
         
         # --- Group 4: 识别与导出 ---
-        grp_ai = RibbonGroup(self._t("识别与导出", "OCR/Export"))
+        grp_ai = RibbonGroup(self._t("文字识别", "Text recognition"))
+        self.btn_native = RibbonLargeBtn(self._t("提取\n原文", "PDF\nText"), "fa5s.file-alt", color="#126B65")
+        self.btn_native.setToolTip(self._t("提取未编辑 PDF 页的原文与样式，并保留图形背景",
+                                         "Extract text and preserve graphics on untouched PDF pages"))
+        self.btn_native.clicked.connect(self.use_pdf_text)
+        grp_ai.add_widget(self.btn_native)
         self.btn_ocr_current = RibbonLargeBtn(self._t("OCR\n本页", "OCR\nCurrent"), "fa5s.eye", color=PPT_THEME_RED)
         self.btn_ocr_current.clicked.connect(self.run_ocr_current_slide)
 
@@ -4250,10 +4205,13 @@ class PPTCloneApp(QMainWindow):
         
         self.btn_export = RibbonLargeBtn(self._t("导出\nPPT", "Export\nPPT"), "fa5s.file-powerpoint", color=PPT_THEME_RED)
         self.btn_export.clicked.connect(self.export_ppt)
+        self.btn_export.setStyleSheet(
+            "QToolButton { background: #FDE9DF; color: #9D3419; border: 1px solid #F6C6B8;"
+            "border-radius: 8px; font-weight: bold; } QToolButton:hover { background: #FFD8C9; }")
         
         grp_ai.add_widget(self.btn_ocr_current)
         grp_ai.add_widget(self.btn_ocr_all)
-        grp_ai.add_widget(self.btn_export)
+
         lay_home.addWidget(grp_ai)
 
         lay_home.addWidget(RibbonSeparator())
@@ -4335,13 +4293,20 @@ class PPTCloneApp(QMainWindow):
         grp_inpaint.add_widget(mode_ops)
         grp_inpaint.add_widget(preview_ops)
         lay_home.addWidget(grp_inpaint)
-
-        # >>>>> 插入分隔线 4 (末尾) <<<<<
         lay_home.addWidget(RibbonSeparator())
-        
+        grp_output = RibbonGroup(self._t("输出", "Output"))
+        grp_output.add_widget(self.btn_export)
+        lay_home.addWidget(grp_output)
+
         lay_home.addStretch() # 向左对齐
 
-        self.tabs.addTab(tab_home, self._t("开始", "Home"))
+        ribbon_scroll = QScrollArea()
+        ribbon_scroll.setWidgetResizable(True)
+        ribbon_scroll.setFrameShape(QFrame.NoFrame)
+        ribbon_scroll.setWidget(tab_home)
+        self.tabs.addTab(ribbon_scroll, self._t("开始", "Home"))
+        self.tabs.addTab(tab_edit, self._t("编辑", "Edit"))
+        self.tabs.currentChanged.connect(self._resize_ribbon)
 
         # --- 视图标签页 ---
         tab_view = QWidget()
@@ -4395,7 +4360,7 @@ class PPTCloneApp(QMainWindow):
         self.update_color_preview()
 
         btn_color_picker = QPushButton(self._t("颜色", "Color"))
-        btn_color_picker.setIcon(qta.icon("fa5s.palette", color="#666"))
+        btn_color_picker.setIcon(_safe_qta_icon("fa5s.palette", color="#666"))
         btn_color_picker.setFixedHeight(20)
         btn_color_picker.setStyleSheet("""
             QPushButton { padding: 1px 6px; background: white; border: 1px solid #CCC; border-radius: 3px; font-size: 11px; }
@@ -4405,7 +4370,7 @@ class PPTCloneApp(QMainWindow):
         row2_l.addWidget(btn_color_picker)
 
         self.btn_eyedropper = QPushButton(self._t("吸管", "Pick"))
-        self.btn_eyedropper.setIcon(qta.icon("fa5s.eye-dropper", color="#666"))
+        self.btn_eyedropper.setIcon(_safe_qta_icon("fa5s.eye-dropper", color="#666"))
         self.btn_eyedropper.setFixedHeight(20)
         self.btn_eyedropper.setStyleSheet("""
             QPushButton { padding: 1px 6px; background: white; border: 1px solid #CCC; border-radius: 3px; font-size: 11px; }
@@ -4563,13 +4528,17 @@ class PPTCloneApp(QMainWindow):
         # 固定缩略图栏宽度：用 min/max 避免 QSplitter 拉伸后产生“空白条”
         self.list_thumb.setMinimumWidth(230)
         self.list_thumb.setMaximumWidth(230)
-        self.list_thumb.setStyleSheet("background: #F3F3F3; border: none; border-right: 1px solid #DDD;")
+        self.list_thumb.setStyleSheet("QListWidget { background: #FBFCFE; border-right: 1px solid #D5DDE7; } QListWidget QWidget { background: transparent; } QListWidget::item:selected { background: #FDE9DF; border: 1px solid #D26745; }")
         self.list_thumb.currentRowChanged.connect(self.switch_slide)
         splitter.addWidget(self.list_thumb)
         
         self.scene = QGraphicsScene()
+        self._auto_fit = True
+        self._fit_timer = QTimer(self)
+        self._fit_timer.setSingleShot(True)
+        self._fit_timer.timeout.connect(self._fit_if_automatic)
         self.view = CustomGraphicsView(self.scene, self)
-        self.view.setStyleSheet("background: #E6E6E6; border: none;")
+        self.view.setStyleSheet("background: #E9EFF6; border: none;")
         self.view.setAlignment(Qt.AlignCenter)
         # 避免频繁修改透明度/画刷后出现“底图不刷新/消失”的重绘伪影
         try:
@@ -4577,7 +4546,13 @@ class PPTCloneApp(QMainWindow):
             self.view.setCacheMode(QGraphicsView.CacheNone)
         except Exception:
             pass
-        splitter.addWidget(self.view)
+        self.workspace = QStackedWidget()
+        self.workspace.setMinimumWidth(200)
+        self.workspace.setMinimumHeight(220)
+        self.workspace.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
+        self.workspace.addWidget(start_page(self))
+        self.workspace.addWidget(self.view)
+        splitter.addWidget(self.workspace)
         
         # 右侧属性面板：用 QScrollArea 防止窗口高度不足时被挡住；并避免全屏出现多余空白条
         self.right_panel = QWidget()
@@ -4615,31 +4590,33 @@ class PPTCloneApp(QMainWindow):
         
         btn_lang = QPushButton(self._t("中文", "English"))
         sb_layout.addWidget(btn_lang)
-        
-        sb_layout.addStretch()
+        self.export_status = QLabel()
+        self.export_status.setObjectName("ExportStatus")
+        self.export_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        sb_layout.addWidget(self.export_status, 1)
         
         # Bottom quick buttons: bind to the same actions/shortcuts.
         btn_help = QPushButton()
-        btn_help.setIcon(qta.icon("fa5s.keyboard", color="white"))
+        btn_help.setIcon(_safe_qta_icon("fa5s.keyboard", color="white"))
         btn_help.setToolTip(self._t("快捷键 (F1)", "Shortcuts (F1)"))
         btn_help.clicked.connect(self.show_shortcuts)
         sb_layout.addWidget(btn_help)
 
         btn_toggle_left = QPushButton()
-        btn_toggle_left.setIcon(qta.icon("fa5s.th-large", color="white"))
+        btn_toggle_left.setIcon(_safe_qta_icon("fa5s.th-large", color="white"))
         btn_toggle_left.setToolTip(self._t("显示/隐藏缩略图 (Ctrl+Alt+L)", "Toggle thumbnails (Ctrl+Alt+L)"))
         btn_toggle_left.clicked.connect(self.toggle_left_panel)
         sb_layout.addWidget(btn_toggle_left)
 
         btn_preview = QPushButton()
         # “电脑/显示器”图标：预览PPT
-        btn_preview.setIcon(qta.icon("fa5s.tv", color="white"))
+        btn_preview.setIcon(_safe_qta_icon("fa5s.tv", color="white"))
         btn_preview.setToolTip(self._t("预览PPT (F5)", "Preview PPT (F5)"))
         btn_preview.clicked.connect(self.preview_ppt)
         sb_layout.addWidget(btn_preview)
         
         btn_fit = QPushButton()
-        btn_fit.setIcon(qta.icon("fa5s.expand-arrows-alt", color="white"))
+        btn_fit.setIcon(_safe_qta_icon("fa5s.expand-arrows-alt", color="white"))
         btn_fit.setToolTip(self._t("适应窗口 (Ctrl+0)", "Fit to window (Ctrl+0)"))
         btn_fit.clicked.connect(self.fit_view_to_window)
         sb_layout.addWidget(btn_fit)
@@ -4657,6 +4634,8 @@ class PPTCloneApp(QMainWindow):
         sb_layout.addWidget(self.lbl_zoom_val)
         
         main_layout.addWidget(status_bar)
+        self._reset_right_panel_state()
+        self.update_status()
 
     def _fix_splitter_sizes(self):
         """锁定左右侧栏宽度，把剩余空间给中间视图，避免出现多余空白区域。"""
@@ -4683,8 +4662,15 @@ class PPTCloneApp(QMainWindow):
         finally:
             self._fixing_splitter = False
 
+    def _resize_ribbon(self, index):
+        self.tabs.setFixedHeight(148 if index == 0 else 184)
+        if hasattr(self, "_fit_timer"):
+            self._fit_timer.start(40)
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        if hasattr(self, "_fit_timer"):
+            self._fit_timer.start(40)
         # 窗口尺寸变化时也修正一次，防止全屏/还原后出现空白条
         try:
             self._fix_splitter_sizes()
@@ -4695,25 +4681,54 @@ class PPTCloneApp(QMainWindow):
         l = QVBoxLayout(self.right_panel)
         # 右侧面板宽度固定，减小内边距避免控件被挤到右侧边缘
         l.setContentsMargins(12, 18, 16, 18)
-        hdr = QLabel(self._t("设置对象格式", "Format Selection"))
-        hdr.setStyleSheet("font-weight: bold; font-size: 14px; margin-bottom: 12px;")
+        l.setSpacing(8)
+        hdr = QLabel(self._t("文字与样式", "Text & style"))
+        hdr.setObjectName("FormatTitle")
         l.addWidget(hdr)
-        l.addWidget(QLabel(self._t("文本内容:", "Text:")))
+        self.style_source = QLabel()
+        self.style_source.setObjectName("StyleSource")
+        self.style_source.setTextFormat(Qt.PlainText)
+        self.style_source.setWordWrap(True)
+        l.addWidget(self.style_source)
         self.txt_edit = QTextEdit()
-        self.txt_edit.setFixedHeight(100)
-        self.txt_edit.setStyleSheet("border: 1px solid #CCC; background: #FAFAFA;")
+        self.txt_edit.setPlaceholderText(self._t("在这里校对文字", "Edit selected text"))
+        self.txt_edit.setAcceptRichText(False)
+        self.txt_edit.setFixedHeight(78)
         self.txt_edit.textChanged.connect(self.sync_text_change)
         l.addWidget(self.txt_edit)
-        l.addSpacing(10)
-        l.addWidget(QLabel(self._t("字体大小:", "Font size:")))
+        l.addWidget(QLabel(self._t("字体与字号", "Font and size")))
+        font_row = QHBoxLayout()
+        self.font_picker = QFontComboBox()
+        self.font_picker.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.font_picker.setMinimumContentsLength(5)
+        self.font_picker.setAccessibleName(self._t("字体", "Font family"))
+        self.font_picker.currentFontChanged.connect(self.change_font_family)
+        font_row.addWidget(self.font_picker, 1)
+        self.size_input = QDoubleSpinBox()
+        self.size_input.setRange(1, FONT_SIZE_MAX)
+        self.size_input.setDecimals(2)
+        self.size_input.setFixedWidth(110)
+        self.size_input.setValue(12)
+        self.size_input.setSuffix(" pt")
+        self.size_input.setKeyboardTracking(False)
+        self.size_input.setAccessibleName(self._t("字号", "Point size"))
+        self.size_input.valueChanged.connect(self.set_exact_size)
+        font_row.addWidget(self.size_input)
+        l.addLayout(font_row)
+        type_actions = QHBoxLayout()
+        self.fit_button = QPushButton(self._t("适配字号", "Fit size"))
+        self.fit_button.setToolTip(self._t("按文字框自动适配字号", "Fit size to box"))
+        self.fit_button.clicked.connect(self.reset_font_size)
+        type_actions.addWidget(self.fit_button)
+        self.restore_type = QPushButton(self._t("还原样式", "Restore style"))
+        self.restore_type.setToolTip(self._t("恢复提取时的字体、字号和颜色，保留改过的文字和位置",
+                                              "Restore the extracted font, size and color. Keep edits and position."))
+        self.restore_type.clicked.connect(self.restore_source_type)
+        self.restore_type.setEnabled(False)
+        type_actions.addWidget(self.restore_type)
+        l.addLayout(type_actions)
         self.slider_font = QSlider(Qt.Horizontal)
-        self.slider_font.setStyleSheet("""
-            QSlider::groove:horizontal { height: 3px; background: #DDD; }
-            QSlider::handle:horizontal { background: #D24726; width: 12px; height: 12px; margin: -5px 0; border-radius: 6px; }
-        """)
-        # PPT title text can easily exceed 72pt (e.g. 1080p/4K slides). Keep the UI range large enough
-        # so selecting a big box doesn't clamp the value to the slider max.
-        self.slider_font.setRange(FONT_SIZE_MIN, FONT_SIZE_MAX)
+        self.slider_font.setRange(1, FONT_SIZE_MAX)
         self.slider_font.setValue(12)
         self.slider_font.valueChanged.connect(self.on_font_size_changed)
         self.slider_font.sliderPressed.connect(self.push_undo)
@@ -4733,14 +4748,20 @@ class PPTCloneApp(QMainWindow):
         self.text_color_preview.setStyleSheet("background: black; border: 1px solid #ccc;")
         ts.addWidget(self.text_color_preview, 0, 0, 1, 1)
         self.btn_text_color = QPushButton(self._t("文字颜色", "Text color"))
-        self.btn_text_color.setIcon(qta.icon("fa5s.font", color="#666"))
+        self.btn_text_color.setIcon(_safe_qta_icon("fa5s.font", color="#666"))
+        self.btn_text_color.setToolTip(self._t("更改文字颜色", "Change text color"))
         self.btn_text_color.clicked.connect(self.choose_text_color)
         self.btn_text_color.setEnabled(False)
         self.btn_text_color.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         ts.addWidget(self.btn_text_color, 0, 1, 1, 2)
 
-        self.chk_bold = QCheckBox(self._t("加粗", "Bold"))
-        self.chk_bold.stateChanged.connect(self.toggle_bold)
+        self.chk_italic = QPushButton(self._t("斜体", "Italic"))
+        self.chk_italic.setCheckable(True)
+        self.chk_italic.clicked.connect(lambda checked: self._set_type(italic=checked))
+        ts.addWidget(self.chk_italic, 1, 0)
+        self.chk_bold = QPushButton(self._t("加粗", "Bold"))
+        self.chk_bold.setCheckable(True)
+        self.chk_bold.clicked.connect(self.toggle_bold)
         self.chk_bold.setEnabled(False)
         ts.addWidget(self.chk_bold, 0, 3, 1, 1)
 
@@ -4781,14 +4802,14 @@ class PPTCloneApp(QMainWindow):
         bg_layout.addWidget(self.custom_color_preview, 0, 1, 1, 1)
 
         self.btn_choose_custom_color = QPushButton(self._t("选择", "Choose"))
-        self.btn_choose_custom_color.setIcon(qta.icon("fa5s.palette", color="#666"))
+        self.btn_choose_custom_color.setIcon(_safe_qta_icon("fa5s.palette", color="#666"))
         self.btn_choose_custom_color.clicked.connect(self.choose_custom_color)
         self.btn_choose_custom_color.setEnabled(False)
         self.btn_choose_custom_color.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         bg_layout.addWidget(self.btn_choose_custom_color, 1, 0, 1, 1)
 
         self.btn_pick_custom_color = QPushButton(self._t("吸管", "Pick"))
-        self.btn_pick_custom_color.setIcon(qta.icon("fa5s.eye-dropper", color="#666"))
+        self.btn_pick_custom_color.setIcon(_safe_qta_icon("fa5s.eye-dropper", color="#666"))
         self.btn_pick_custom_color.setCheckable(True)
         self.btn_pick_custom_color.setStyleSheet("""
             QPushButton { padding: 4px 10px; background: white; border: 1px solid #CCC; border-radius: 3px; }
@@ -4848,7 +4869,7 @@ class PPTCloneApp(QMainWindow):
 
         l.addStretch()
         btn_del = QPushButton(self._t("删除选中框（支持 Ctrl 多选）", "Delete selected boxes (Ctrl multi-select)"))
-        btn_del.setIcon(qta.icon("fa5s.trash-alt", color="#D24726"))
+        btn_del.setIcon(_safe_qta_icon("fa5s.trash-alt", color="#D24726"))
         btn_del.setStyleSheet("QPushButton { border: 1px solid #D24726; color: #D24726; padding: 6px; background: white; border-radius: 4px; } QPushButton:hover { background: #FFF3F0; }")
         btn_del.clicked.connect(self.delete_box)
         l.addWidget(btn_del)
@@ -4877,6 +4898,7 @@ class PPTCloneApp(QMainWindow):
         except Exception:
             self.temp_dir = tempfile.mkdtemp(prefix="ocr_scaled_")
         self.scaled_images = {}
+        self._ocr_scales = {}
 
         for original_path in images:
             try:
@@ -4892,16 +4914,12 @@ class PPTCloneApp(QMainWindow):
                     self.scaled_images[original_path] = original_path
                     continue
 
-                if OCR_MIN_IMAGE_HEIGHT <= h <= OCR_MAX_IMAGE_HEIGHT:
+                new_w, new_h = ocr_image_size(w, h)
+                if (new_w, new_h) == (w, h):
                     self.scaled_images[original_path] = original_path
                     continue
 
-                target_h = OCR_MIN_IMAGE_HEIGHT if h < OCR_MIN_IMAGE_HEIGHT else OCR_MAX_IMAGE_HEIGHT
-                scale = target_h / max(1, h)
-                new_w = int(w * scale)
-                new_h = target_h
-
-                interpolation = cv2.INTER_CUBIC if scale > 1.0 else cv2.INTER_AREA
+                interpolation = cv2.INTER_AREA if new_w < w or new_h < h else cv2.INTER_CUBIC
                 scaled_img = cv2.resize(img, (new_w, new_h), interpolation=interpolation)
 
                 # 保存到临时目录
@@ -4910,6 +4928,7 @@ class PPTCloneApp(QMainWindow):
                     raise RuntimeError("无法写入缩放后的临时图片")
 
                 self.scaled_images[original_path] = scaled_path
+                self._ocr_scales[original_path] = (w / new_w, h / new_h)
 
             except Exception as e:
                 logger.warning(f"缩放图片失败 {original_path}: {e}")
@@ -4922,17 +4941,42 @@ class PPTCloneApp(QMainWindow):
             "",
             "Images (*.jpg *.jpeg *.png *.bmp *.tif *.tiff)",
         )
-        if not paths: return
-        for p in paths:
-            self._add_image_item(p)
+        if not paths:
+            return
+        self._import_image_paths(paths)
+
+    def _import_image_paths(self, paths):
+        imported = 0
+        skipped = []
+        for path in paths or []:
+            if not os.path.isfile(path) or not QImageReader(path).canRead():
+                skipped.append(path)
+                continue
+            self._add_image_item(path)
+            imported += 1
         self.update_status()
+        if skipped:
+            names = "\n".join(os.path.basename(path) for path in skipped[:10])
+            if len(skipped) > 10:
+                names += self._t("\n……还有更多文件", "\n...and more files")
+            QMessageBox.warning(
+                self,
+                self._t("部分文件未导入", "Some files were skipped"),
+                self._t(
+                    f"以下文件不是可读取的图片：\n{names}",
+                    f"The following files are not readable images:\n{names}",
+                ),
+            )
+        return imported
 
     def import_pdfs(self):
         """导入 PDF：把每一页渲染成图片后加入左侧缩略图列表，供 OCR 识别/导出"""
         paths, _ = QFileDialog.getOpenFileNames(None, self._t("导入PDF", "Import PDF"), "", "PDF (*.pdf)")
         if not paths:
             return
+        self._import_pdf_paths(paths)
 
+    def _import_pdf_paths(self, paths):
         try:
             import fitz  # PyMuPDF
         except Exception:
@@ -4949,6 +4993,9 @@ class PPTCloneApp(QMainWindow):
         for p in paths:
             try:
                 doc = fitz.open(p)
+                if doc.needs_pass:
+                    doc.close()
+                    raise ValueError(self._t("请先解除 PDF 密码保护。", "Unlock the PDF before importing."))
                 docs.append((p, doc))
                 total_pages += int(getattr(doc, "page_count", 0) or 0)
             except Exception as e:
@@ -4972,13 +5019,11 @@ class PPTCloneApp(QMainWindow):
         progress.setMinimumDuration(0)
         progress.setValue(0)
 
-        imported = 0
+        imported = processed = 0
         canceled = False
         try:
             import time
-            stamp = int(time.time())
-            # Render scale: 2x (approx 144 DPI on a 72 DPI base), good balance for OCR.
-            zoom = 2.0
+            stamp = time.time_ns()
             for pdf_path, doc in docs:
                 for page_index in range(int(doc.page_count or 0)):
                     if progress.wasCanceled():
@@ -4986,6 +5031,7 @@ class PPTCloneApp(QMainWindow):
                         break
                     try:
                         page = doc.load_page(page_index)
+                        zoom = pdf_zoom(page)
                         pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
                         out_path = build_asset_path(
                             self.slide_assets_dir,
@@ -4995,15 +5041,23 @@ class PPTCloneApp(QMainWindow):
                             ext=".png",
                         )
                         pix.save(out_path)
+                        del pix
                         self._add_image_item(out_path)
+                        imported += 1
+                        try:
+                            self.pdf_styles[out_path] = pdf_boxes(page, zoom)
+                            self.pdf_sources[out_path] = (os.path.abspath(pdf_path), page_index,
+                                                          os.stat(pdf_path).st_mtime_ns)
+                        except Exception as exc:
+                            logger.debug("PDF font metadata unavailable: %s", exc)
                     except Exception as e:
                         QMessageBox.warning(
                             self,
                             self._t("提示", "Info"),
                             self._t(f"PDF渲染失败：{pdf_path}\n第 {page_index+1} 页\n{e}", f"PDF render failed: {pdf_path}\nPage {page_index+1}\n{e}"),
                         )
-                    imported += 1
-                    progress.setValue(imported)
+                    processed += 1
+                    progress.setValue(processed)
                 if canceled:
                     break
         finally:
@@ -5017,8 +5071,40 @@ class PPTCloneApp(QMainWindow):
                 except Exception:
                     pass
 
-        # Keep behavior consistent with "导入图片" (no auto-select), just refresh status.
         self.update_status()
+        return imported
+
+    def dragEnterEvent(self, event):
+        urls = event.mimeData().urls() if event.mimeData().hasUrls() else []
+        paths = [url.toLocalFile() for url in urls if url.isLocalFile()]
+        images, pdfs, _ = classify_import_paths(paths)
+        if images or pdfs:
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event):
+        urls = event.mimeData().urls() if event.mimeData().hasUrls() else []
+        paths = [url.toLocalFile() for url in urls if url.isLocalFile()]
+        images, pdfs, unsupported = classify_import_paths(paths)
+        if images:
+            self._import_image_paths(images)
+        if pdfs:
+            self._import_pdf_paths(pdfs)
+        if unsupported:
+            names = "\n".join(os.path.basename(path) for path in unsupported[:10])
+            QMessageBox.information(
+                self,
+                self._t("未支持的文件", "Unsupported files"),
+                self._t(
+                    f"仅支持图片和 PDF，已跳过：\n{names}",
+                    f"Only images and PDFs are supported. Skipped:\n{names}",
+                ),
+            )
+        if images or pdfs:
+            event.acceptProposedAction()
+        else:
+            event.ignore()
 
     def _ensure_inpaint_ready(self) -> bool:
         if not bool(self.settings.get("inpaint_enabled", True)):
@@ -5338,6 +5424,58 @@ class PPTCloneApp(QMainWindow):
     def _on_ocr_thread_done(self, progress, image_paths):
         progress.close()
 
+    def use_pdf_text(self):
+        """Convert untouched PDF pages only. Keep edits, ROIs and original page files."""
+        import fitz
+        from pathlib import Path
+        from uuid import uuid4
+        pending = [p for p in self.images if self.pdf_styles.get(p) and p in self.pdf_sources
+                   and not self.box_data.get(p) and not self.roi_by_image.get(p)
+                   and p not in self.inpaint_variants]
+        if not pending:
+            QMessageBox.information(self, "PDF", self._t(
+                "没有可提取的未编辑页面。扫描件请运行 OCR，已有文字框或选区的页面会保留。",
+                "No untouched text pages. Use OCR for scans. Edits and selections are preserved."))
+            return
+        progress = QProgressDialog(self._t("提取 PDF 文字…", "Extracting PDF text…"),
+                                   self._t("取消", "Cancel"), 0, len(pending), self)
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(300)
+        prepared = {}
+        try:
+            with contextlib.ExitStack() as stack:
+                docs = {}
+                for i, path in enumerate(pending):
+                    progress.setValue(i)
+                    if progress.wasCanceled():
+                        return
+                    source, number, stamp = self.pdf_sources[path]
+                    if os.stat(source).st_mtime_ns != stamp:
+                        raise ValueError(self._t("PDF 已变更，请重新导入。", "PDF changed. Import it again."))
+                    if source not in docs:
+                        docs[source] = stack.enter_context(fitz.open(source))
+                    page = docs[source][number]
+                    data = native_background(page, self.pdf_styles[path], pdf_zoom(page))
+                    target = Path(self.slide_assets_dir) / f"native_{uuid4().hex}.png"
+                    target.write_bytes(data)
+                    prepared[path] = str(target)
+        except Exception as exc:
+            QMessageBox.warning(self, "PDF", str(exc))
+            return
+        finally:
+            progress.close()
+        self.push_undo()
+        for path, target in prepared.items():
+            self.box_data[path] = copy.deepcopy(self.pdf_styles[path])
+            for box in self.box_data[path]:
+                _remember_source_type(box)
+            self.inpaint_variants[path] = target
+        self.show_inpaint_preview = True
+        self._sync_inpaint_preview_toggle()
+        # The original thumbnail still identifies the page when text was removed.
+        self._refresh_thumb_images()
+        self.switch_slide(self.list_thumb.currentRow())
+
     def run_ocr_current_slide(self):
         """OCR：仅识别当前页"""
         if not self.current_img:
@@ -5394,13 +5532,7 @@ class PPTCloneApp(QMainWindow):
         except Exception:
             pass
 
-        # 如果是临时生成页资源，尽量删除文件
-        try:
-            if path and os.path.exists(path) and os.path.commonpath([self.slide_assets_dir, path]) == self.slide_assets_dir:
-                os.remove(path)
-        except Exception:
-            pass
-
+        # Keep session assets until close so undo can restore deleted pages.
         self._rebuild_thumb_list(select_index=min(idx, len(self.images) - 1))
 
     def duplicate_slide(self, *args):
@@ -5431,6 +5563,12 @@ class PPTCloneApp(QMainWindow):
 
         # 深拷贝文本框数据
         boxes = copy.deepcopy(self.box_data.get(src, []))
+        if src in self.pdf_styles:
+            self.pdf_styles[dst] = self.pdf_styles[src]
+            if src in self.pdf_sources:
+                self.pdf_sources[dst] = self.pdf_sources[src]
+        if src in self.inpaint_variants:
+            self.inpaint_variants[dst] = self.inpaint_variants[src]
         self.images.insert(idx + 1, dst)
         self.box_data[dst] = boxes
         self._rebuild_thumb_list(select_index=idx + 1)
@@ -5487,6 +5625,7 @@ class PPTCloneApp(QMainWindow):
             "text_color": [0, 0, 0],
         }
         self.box_data.setdefault(self.current_img, []).append(model)
+        self._update_export_status()
 
         item = CanvasTextBox(model, "", len(self.box_data[self.current_img]) - 1, self)
         self.scene.addItem(item)
@@ -5635,6 +5774,7 @@ class PPTCloneApp(QMainWindow):
         model.setdefault("bg_color", None)
 
         self.box_data.setdefault(self.current_img, []).append(model)
+        self._update_export_status()
         item = CanvasTextBox(model, "", len(self.box_data[self.current_img]) - 1, self)
         self.scene.addItem(item)
         self.on_item_clicked(item)
@@ -5645,6 +5785,8 @@ class PPTCloneApp(QMainWindow):
         if not (self.selected_box and isinstance(self.selected_box, CanvasTextBox) and isinstance(self.selected_box.model, dict)):
             return
         self._format_brush_style = {
+            "type": {k: copy.deepcopy(self.selected_box.model.get(k)) for k in (
+                "font_family", "font_size", "text_color", "bold", "italic", "align", "bg_alpha")},
             "use_custom_bg": bool(self.selected_box.use_custom_bg),
             "bg_color": (
                 [int(self.selected_box.custom_bg_color.red()), int(self.selected_box.custom_bg_color.green()), int(self.selected_box.custom_bg_color.blue())]
@@ -5657,44 +5799,14 @@ class PPTCloneApp(QMainWindow):
     def on_ocr_result(self, image_path, results, roi_used=None):
         """处理OCR识别结果"""
         results = results or []
-        # 计算缩放比例，将坐标还原到原图尺寸
-        scaled_path = self.scaled_images.get(image_path, image_path)
+        # Use actual resize dimensions (including integer rounding). Decode only for color.
+        if results and image_path in self._ocr_scales:
+            sx, sy = self._ocr_scales[image_path]
+            _map_ocr_boxes(results, sx=sx, sy=sy)
 
-        if scaled_path != image_path:
-            # 读取原图和缩放图的尺寸
-            original_img = _imread_any(image_path)
-            scaled_img = _imread_any(scaled_path)
-
-            if original_img is not None and scaled_img is not None:
-                orig_h, orig_w = original_img.shape[:2]
-                scaled_h, scaled_w = scaled_img.shape[:2]
-
-                # 计算缩放比例（防止除零）
-                scale_x = orig_w / max(1, scaled_w)
-                scale_y = orig_h / max(1, scaled_h)
-
-                # 还原坐标
-                for result in results:
-                    if 'rect' in result:
-                        rect = result['rect']
-                        # 确保rect是元组或列表
-                        if isinstance(rect, (tuple, list)) and len(rect) == 4:
-                            x, y, w, h = rect
-                            result['rect'] = [
-                                int(x * scale_x),
-                                int(y * scale_y),
-                                int(w * scale_x),
-                                int(h * scale_y)
-                            ]
-
-        # 初始化每个文本框的可编辑字段（用于后续：移动/改字/自定义背景色/删除）
-        # 读取原图用于提取文字颜色（用更稳的读取方式，兼容 Windows 非 ASCII 路径）
-        original_img = None
-        try:
-            original_img = _imread_any(image_path)
-        except Exception as e:
-            logger.debug(f"读取原图用于颜色提取失败: {e}")
-
+        match_pdf_styles(results, self.pdf_styles.get(image_path))
+        needs_color = any(b.get("text_color_auto", True) for b in results if isinstance(b, dict))
+        original_img = _imread_any(image_path) if needs_color else None
         for r in results:
             if isinstance(r, dict):
                 r.setdefault("clean_enabled", True)
@@ -5705,20 +5817,24 @@ class PPTCloneApp(QMainWindow):
                 r.setdefault("bg_color", None)  # [r,g,b] or None
                 r.setdefault("bg_alpha", 120)
                 r.setdefault("font_family", "Microsoft YaHei")
+                r.setdefault("style_source", "estimate")
                 r.setdefault("font_size", None)  # pt（None=自动）
                 r.setdefault("bold", False)
                 r.setdefault("align", "left")  # left/center/right
 
                 # 自动提取文字颜色
                 extracted_color = None
-                if original_img is not None and "rect" in r:
+                if original_img is not None and "rect" in r and should_auto_refresh_text_color(r):
                     extracted_color = extract_text_color_from_region(original_img, r["rect"])
                 if extracted_color:
                     # Keep a record of the raw color for debugging/tuning.
                     r.setdefault("text_color_raw", extracted_color)
                     normalize_box_text_color_fields(r)
+                    infer_raster_style(original_img, r)
+                    r["_color_rect"] = list(r["rect"])
                 else:
                     r.setdefault("text_color", [0, 0, 0])
+                _remember_source_type(r)
 
         # ROI OCR：只更新选区内的文本框，保留选区外用户已调整过的框。
         merged = results
@@ -5808,12 +5924,29 @@ class PPTCloneApp(QMainWindow):
             self.cmb_clean_mode.blockSignals(False)
         # 需要禁用的按钮/控件列表
         self._enable_right_panel_widgets(False)
+        for button in (self.chk_bold, self.chk_italic, self.btn_align_left,
+                       self.btn_align_right, self.btn_align_center):
+            button.setChecked(False)
+        has_boxes = self.box_data.get(self.current_img)
+        if has_boxes and self.current_img not in self.inpaint_variants:
+            hint = self._t("校对后请去字，避免导出重影", "Clean the background before export to avoid duplicate text")
+        elif self.pdf_styles.get(self.current_img) and not has_boxes:
+            hint = self._t("点击「提取原文」保留 PDF 样式", "Use PDF Text to keep original styles")
+        else:
+            hint = self._t("选择文字框开始编辑", "Select a text box to edit")
+        self.style_source.setText(hint)
+        self.style_source.setToolTip("")
+        self.restore_type.setEnabled(False)
+        self.btn_text_color.setText(self._t("文字颜色", "Text color"))
+        self.btn_text_color.setAccessibleName(self.btn_text_color.text())
+        self.text_color_preview.setStyleSheet("background: #E3E9F0; border-radius: 5px;")
 
     def _refresh_auto_text_colors_for_image(self, image_path):
         if not image_path:
             return
         boxes = self.box_data.get(image_path, []) or []
-        candidates = [b for b in boxes if isinstance(b, dict) and should_auto_refresh_text_color(b)]
+        candidates = [b for b in boxes if isinstance(b, dict) and should_auto_refresh_text_color(b)
+                      and b.get("_color_rect") != list(b.get("rect") or [])]
         if not candidates:
             return
         original_img = _imread_any(image_path)
@@ -5828,16 +5961,19 @@ class PPTCloneApp(QMainWindow):
             except Exception:
                 extracted_color = None
             if extracted_color:
+                box["_color_rect"] = list(rect)
                 box["text_color_raw"] = [int(v) for v in extracted_color]
+                box["text_color"] = list(box["text_color_raw"])
                 normalize_box_text_color_fields(box)
 
     def _enable_right_panel_widgets(self, enabled: bool):
         """批量启用/禁用右侧面板中与文本框属性相关的控件"""
         widgets_to_toggle = [
+            "txt_edit", "font_picker", "size_input", "fit_button", "slider_font",
             "btn_choose_custom_color",
             "btn_pick_custom_color",
             "btn_text_color",
-            "chk_bold",
+            "chk_bold", "chk_italic",
             "btn_align_left",
             "btn_align_center",
             "btn_align_right",
@@ -5927,10 +6063,15 @@ class PPTCloneApp(QMainWindow):
         except Exception:
             pass
 
+    def _fit_if_automatic(self):
+        if self._auto_fit:
+            self.fit_view_to_window()
+
     def fit_view_to_window(self):
-        if self.scene.itemsBoundingRect().width() > 0:
-            self.view.fitInView(self.scene.itemsBoundingRect(), Qt.KeepAspectRatio)
-            self.view.scale(0.9, 0.9)
+        self._auto_fit = True
+        if self.current_img and self.scene.items():
+            self.view.fitInView(self.scene.sceneRect(), Qt.KeepAspectRatio)
+            self.view.scale(0.96, 0.96)
             self._update_zoom_label()
 
     def _nudge_zoom(self, delta_percent: int):
@@ -5975,7 +6116,9 @@ class PPTCloneApp(QMainWindow):
 
     def toggle_left_panel(self):
         """Show/hide the left thumbnail list."""
-        self._show_left_panel = not bool(getattr(self, "_show_left_panel", True))
+        self._fit_timer.start(0)
+        self._show_left_panel = not self._show_left_panel
+        self.list_thumb.setVisible(bool(self.images) and self._show_left_panel)
         try:
             if self._show_left_panel:
                 self.list_thumb.setMinimumWidth(230)
@@ -5992,7 +6135,9 @@ class PPTCloneApp(QMainWindow):
 
     def toggle_right_panel(self):
         """Show/hide the right properties panel."""
-        self._show_right_panel = not bool(getattr(self, "_show_right_panel", True))
+        self._fit_timer.start(0)
+        self._show_right_panel = not self._show_right_panel
+        self.right_panel_scroll.setVisible(bool(self.images) and self._show_right_panel)
         try:
             if self._show_right_panel:
                 self.right_panel_scroll.setMinimumWidth(RIGHT_PANEL_W)
@@ -6011,6 +6156,7 @@ class PPTCloneApp(QMainWindow):
         dlg = ShortcutsDialog(self)
         dlg.exec()
     def zoom_view(self):
+        self._auto_fit = False
         val = self.zoom_slider.value() / 100.0
         self.view.resetTransform(); self.view.scale(val, val)
         self.lbl_zoom_val.setText(f"{self.zoom_slider.value()}%")
@@ -6023,6 +6169,10 @@ class PPTCloneApp(QMainWindow):
         if self._format_brush_active and self._format_brush_style and isinstance(item, CanvasTextBox):
             try:
                 st = self._format_brush_style
+                self.push_undo_current_slide()
+                item.model.update(st["type"], text_color_manual=True, text_color_auto=False,
+                                  style_source="custom")
+                item.bg_alpha = st["type"]["bg_alpha"] or 0
                 item.use_custom_bg = bool(st.get("use_custom_bg", False))
                 bg = st.get("bg_color")
                 if isinstance(bg, (list, tuple)) and len(bg) == 3:
@@ -6030,7 +6180,7 @@ class PPTCloneApp(QMainWindow):
                 else:
                     item.custom_bg_color = None
                 item._sync_model_bg()
-                item.update_background()
+                item.apply_style_from_model()
             finally:
                 self._format_brush_active = False
                 self._format_brush_style = None
@@ -6056,7 +6206,7 @@ class PPTCloneApp(QMainWindow):
         self.txt_edit.blockSignals(True)
         for c in item.childItems():
             if isinstance(c, QGraphicsTextItem):
-                self.txt_edit.setText(c.toPlainText())
+                self.txt_edit.setPlainText(c.toPlainText())
         self.txt_edit.blockSignals(False)
 
         # 更新右侧栏的自定义颜色状态
@@ -6087,21 +6237,22 @@ class PPTCloneApp(QMainWindow):
         if not m:
             return
 
-        # 字体大小
-        try:
-            fs = m.get("font_size")
-            if fs is None:
-                fs = self.selected_box.txt.font().pointSize() or 12
-            self.slider_font.blockSignals(True)
-            self.slider_font.setValue(int(fs))
-            self.slider_font.blockSignals(False)
-        except Exception:
-            pass
+        self.font_picker.blockSignals(True)
+        self.font_picker.setCurrentFont(QFont(m.get("font_family") or "Microsoft YaHei"))
+        self.font_picker.blockSignals(False)
+        self._sync_size(m)
+        for button, alignment in ((self.btn_align_left, "left"), (self.btn_align_center, "center"),
+                                  (self.btn_align_right, "right")):
+            button.setCheckable(True)
+            button.setChecked(m.get("align", "left") == alignment)
 
         # 文字颜色
         tc = m.get("text_color", [0, 0, 0])
         if isinstance(tc, (list, tuple)) and len(tc) == 3:
             try:
+                hex_color = QColor(*tc).name().upper()
+                self.btn_text_color.setText(hex_color)
+                self.btn_text_color.setAccessibleName(self._t("文字颜色 ", "Text color ") + hex_color)
                 self.text_color_preview.setStyleSheet(
                     f"background-color: rgb({int(tc[0])},{int(tc[1])},{int(tc[2])}); border: 1px solid #ccc;"
                 )
@@ -6112,6 +6263,7 @@ class PPTCloneApp(QMainWindow):
         try:
             self.chk_bold.blockSignals(True)
             self.chk_bold.setChecked(bool(m.get("bold", False)))
+            self.chk_italic.setChecked(bool(m.get("italic", False)))
             self.chk_bold.blockSignals(False)
         except Exception:
             pass
@@ -6150,12 +6302,64 @@ class PPTCloneApp(QMainWindow):
             self.selected_box._sync_model_bg()
             self._force_canvas_redraw()
 
-    def on_font_size_changed(self, val):
-        m = self._get_selected_model()
-        if not m:
+    def restore_source_type(self):
+        box = self._get_selected_model()
+        source = box.get("_source_type") if box else None
+        if not source:
             return
-        m["font_size"] = int(val)
+        self.push_undo_current_slide()
+        for key in _SOURCE_TYPE_FIELDS:
+            box.pop(key, None)
+        box.update(copy.deepcopy(source))
         self._apply_selected_style()
+        self.refresh_right_panel_from_selected()
+
+    def _sync_size(self, box):
+        source = box.get("_source_type")
+        self.restore_type.setEnabled(bool(source) and any(
+            box.get(key) != source.get(key) for key in _SOURCE_TYPE_FIELDS))
+        value = box.get("font_size") or self.fit_box(box, *box["rect"][2:])
+        for control, number in ((self.slider_font, round(value)), (self.size_input, value)):
+            control.blockSignals(True)
+            control.setValue(number)
+            control.blockSignals(False)
+        family = box.get("font_family") or "Microsoft YaHei"
+        if box.get("style_source") == "pdf":
+            label = self._t("PDF 原始样式", "PDF style")
+        elif box.get("style_source") == "estimate":
+            label = self._t("图像估算", "Image estimate")
+        elif box.get("font_size"):
+            label = self._t("指定字号", "Fixed size")
+        else:
+            label = self._t("自动适配", "Auto fit")
+        if family.casefold() != self.font_picker.currentFont().family().casefold():
+            from PySide6.QtGui import QFontInfo
+            if not QFontInfo(QFont(family)).exactMatch() and QFontInfo(QFont(family)).family().casefold() != family.casefold():
+                label += self._t("（系统字体替代）", " (substituted)")
+        self.style_source.setText(f"{label}  ·  {family}")
+        self.style_source.setToolTip(family)
+
+    def _set_type(self, **fields):
+        box = self._get_selected_model()
+        if not box or all(box.get(k) == v for k, v in fields.items()):
+            return
+        if not self.slider_font.isSliderDown():
+            self.push_undo_current_slide()
+        box.update(fields, style_source="custom")
+        self._apply_selected_style()
+        self._sync_size(box)
+
+    def change_font_family(self, font):
+        self._set_type(font_family=font.family())
+
+    def set_exact_size(self, value):
+        self._set_type(font_size=value)
+
+    def reset_font_size(self):
+        self._set_type(font_size=None)
+
+    def on_font_size_changed(self, val):
+        self.set_exact_size(val)
 
     def choose_text_color(self, *args):
         m = self._get_selected_model()
@@ -6172,6 +6376,7 @@ class PPTCloneApp(QMainWindow):
             m["text_color"] = [color.red(), color.green(), color.blue()]
             m["text_color_auto"] = False
             m["text_color_manual"] = True
+            m["style_source"] = "custom"
             self.refresh_right_panel_from_selected()
             self._apply_selected_style()
 
@@ -6181,7 +6386,9 @@ class PPTCloneApp(QMainWindow):
             return
         self.push_undo_current_slide()
         m["bold"] = bool(state)
+        m["style_source"] = "custom"
         self._apply_selected_style()
+        self._sync_size(m)
 
     def set_align(self, align: str):
         m = self._get_selected_model()
@@ -6190,6 +6397,7 @@ class PPTCloneApp(QMainWindow):
         self.push_undo_current_slide()
         m["align"] = align
         self._apply_selected_style()
+        self.refresh_right_panel_from_selected()
 
     def on_bg_alpha_changed(self, val):
         """单个文本框透明度 - 拖动时轻量更新，释放时重建"""
@@ -6246,7 +6454,7 @@ class PPTCloneApp(QMainWindow):
         self.push_undo_current_slide()
         keys = [
             "use_custom_bg", "bg_color", "bg_alpha",
-            "font_family", "font_size", "bold", "align", "text_color",
+            "font_family", "font_size", "bold", "italic", "align", "text_color",
         ]
         boxes = self.box_data.get(self.current_img, [])
         for b in boxes:
@@ -6256,6 +6464,7 @@ class PPTCloneApp(QMainWindow):
                 continue
             for k in keys:
                 b[k] = copy.deepcopy(src.get(k))
+            b.update(text_color_auto=False, text_color_manual=True, style_source="custom")
 
         # 画布上同步刷新
         for it in self.scene.items():
@@ -6270,6 +6479,9 @@ class PPTCloneApp(QMainWindow):
                     c.setPlainText(new_text)
                     if isinstance(self.selected_box, CanvasTextBox) and isinstance(self.selected_box.model, dict):
                         self.selected_box.model["text"] = new_text
+                        self._apply_selected_style()
+                        self._sync_size(self.selected_box.model)
+
     def delete_box(self, *args):
         """Delete every selected text box and keep box_data/export in sync."""
         if not self.current_img:
@@ -6306,7 +6518,12 @@ class PPTCloneApp(QMainWindow):
         self.txt_edit.clear()
         self.txt_edit.blockSignals(False)
 
-        # 重置右侧面板状态
+        # Rebuilding after a preview toggle restores selection by model index.
+        positions = {id(box): i for i, box in enumerate(self.box_data.get(self.current_img, ()))}
+        for item in self.scene.items():
+            if isinstance(item, CanvasTextBox) and id(item.model) in positions:
+                item.model_index = positions[id(item.model)]
+        self._update_export_status()
         self._reset_right_panel_state()
 
     def toggle_custom_bg(self, state):
@@ -6391,38 +6608,15 @@ class PPTCloneApp(QMainWindow):
             f"border: 1px solid #ccc;"
         )
 
-    def fit_font_size_pt_like_ppt(self, text: str, box_w_px, box_h_px) -> int:
-        """Return a font size in pt using the same fitting routine as PPT export.
+    def fit_box(self, box, width, height):
+        text = str(box.get("text") or "")
+        family = box.get("font_family") or "Microsoft YaHei"
+        if family == "Microsoft YaHei" and not box.get("bold") and not box.get("italic"):
+            return self.fit_font_size_pt_like_ppt(text, width, height)
+        return fit_points(text, width, height, family, bool(box.get("bold")), bool(box.get("italic")))
 
-        This keeps the canvas preview closer to the final PPT appearance.
-        支持大尺寸图片（如 5504x3072 / 4K 截图），字体大小上限提高到 600pt。
-        """
-        MAX_PT = FONT_SIZE_MAX
-        try:
-            w = max(1, int(round(float(box_w_px or 0))))
-            h = max(1, int(round(float(box_h_px or 0))))
-        except Exception:
-            w, h = 1, 1
-
-        # Lazy init to avoid paying pptx/PIL cost unless we actually need font fitting.
-        if self._ppt_exporter_metrics is None:
-            self._ppt_exporter_metrics = PPTExporter(text_bg_color=None)
-
-        try:
-            pt = self._ppt_exporter_metrics.fit_font_size(
-                str(text or ""),
-                w,
-                h,
-                dpi=96,
-                padding_x=2,
-                padding_y=2,
-                max_pt=MAX_PT,
-            )
-            return int(max(6, min(MAX_PT, int(round(float(pt))))))
-        except Exception:
-            # Fallback: simple height-based estimate (still in pt at 96 DPI mapping).
-            est = int(round(max(6.0, min(float(MAX_PT), (h * 72.0 / 96.0) * 0.8))))
-            return int(est)
+    def fit_font_size_pt_like_ppt(self, text, box_w_px, box_h_px):
+        return fit_points(text, box_w_px, box_h_px, "Microsoft YaHei")
 
     def _prepare_boxes_for_ppt_export(self, image_path: str, boxes):
         """Prepare a non-destructive copy of boxes for PPT export.
@@ -6466,31 +6660,14 @@ class PPTCloneApp(QMainWindow):
             w_s = max(1, int(round(float(w) * float(ppt_scale))))
             h_s = max(1, int(round(float(h) * float(ppt_scale))))
 
-            # If font_size is missing/invalid, or looks like it hit the old 200pt cap on a tall box,
-            # re-fit with the higher cap.
-            fs_raw = m.get("font_size")
             try:
-                fs = int(fs_raw) if fs_raw is not None else None
-            except Exception:
-                fs = None
-
-            need_fit = fs is None
-            try:
-                # Heuristic: existing 200pt often means "capped" for big titles; only override when
-                # the box height clearly allows a much larger size.
-                if (not need_fit) and fs is not None and fs >= 200 and fs <= 205:
-                    h_pt_est = float(h_s) * 72.0 / 96.0
-                    if h_pt_est > (float(fs) + 30.0):
-                        need_fit = True
-            except Exception:
-                pass
-
-            if need_fit:
-                try:
-                    m["font_size"] = int(self.fit_font_size_pt_like_ppt(str(m.get("text") or ""), w_s, h_s))
-                except Exception:
-                    pass
-
+                fs = float(m.get("font_size") or 0)
+            except (TypeError, ValueError):
+                fs = 0
+            if fs > 0:
+                m["font_size"] = max(1, round(fs * ppt_scale, 2))
+            else:
+                m["font_size"] = self.fit_box(m, w_s, h_s)
             out.append(m)
 
         return out
@@ -6519,7 +6696,13 @@ class PPTCloneApp(QMainWindow):
         exporter = self._build_ppt_exporter(export_items)
         for _, export_path, boxes in export_items:
             exporter.add_image_with_text_boxes(export_path, boxes)
-        return exporter.save(output_path)
+        saved = exporter.save(output_path)
+        if not saved and isinstance(exporter.save_error, PermissionError):
+            raise PermissionError(self._t(
+                "无法写入文件。请关闭已打开的演示文稿，或选择可写目录。",
+                "Close the presentation if it is open, or choose a writable folder.",
+            )) from exporter.save_error
+        return saved
 
     def export_ppt(self):
         """导出PPT"""
@@ -6628,7 +6811,9 @@ class PPTCloneApp(QMainWindow):
                 sel_idx = None
 
             # 重建
+            was_auto = self._auto_fit
             self.switch_slide(row)
+            self._auto_fit = was_auto
 
             # 恢复视图
             try:
@@ -7080,8 +7265,35 @@ class PPTCloneApp(QMainWindow):
         except Exception as e:
             QMessageBox.critical(self, self._t("错误", "Error"), self._t(f"预览失败: {str(e)}", f"Preview failed: {str(e)}"))
 
+    def _update_export_status(self):
+        path = self.current_img
+        if not path or not self.images:
+            self.export_status.clear()
+            self.export_status.setToolTip("")
+            return
+        count = len(self.box_data.get(path, ()))
+        original = self._t("原图", "Original")
+        cleaned = self._t("去字底图", "Cleaned")
+        preview = original if self._get_display_image_path(path) == path else cleaned
+        export = original if self._get_export_image_path(path) == path else cleaned
+        message = self._t(f"{count} 个文字框    ·    预览 {preview}    ·    导出 {export}",
+                          f"Text boxes {count}    ·    Preview {preview}    ·    Export {export}")
+        self.export_status.setText(message)
+        self.export_status.setToolTip(message)
+
     def update_status(self):
+        self._update_export_status()
         cnt = len(self.images); row = (self.list_thumb.currentRow() + 1) if cnt > 0 else 0
+        self.btn_native.setEnabled(bool(self.pdf_styles) and any(self.pdf_styles.get(p) for p in self.images))
+        self.list_thumb.setVisible(bool(cnt) and self._show_left_panel)
+        self.right_panel_scroll.setVisible(bool(cnt) and self._show_right_panel)
+        first_import = cnt and self.workspace.currentIndex() == 0
+        self.workspace.setCurrentIndex(1 if cnt else 0)
+        if first_import:
+            self._fit_timer.start(0)
+        if cnt and self.list_thumb.currentRow() < 0:
+            self.list_thumb.setCurrentRow(0)
+            return
         self.lbl_page.setText(self._t(f"幻灯片 {row} / {cnt}", f"Slide {row} / {cnt}"))
 
     def _cleanup_preview_ppts(self):

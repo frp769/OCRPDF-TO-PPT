@@ -280,7 +280,7 @@ These medians apply to this dense page only. They exclude OCR inference, downloa
 
 [Windows installation and real OCR test](https://github.com/frp769/OCRPDF-TO-PPT/actions/runs/51994439258) built a clean environment from an available Python 3.13 x64 and passed the startup preflight. On a page with one native heading and a picture reading HELLO 2026, auto returned one box. Hybrid returned two using PP-OCRv6 medium on the CPU, preserving the blue bold heading. One sample cannot predict recognition accuracy on other scans.
 
-- Fonts are not embedded. Missing fonts can change glyphs and line spacing. Review rotated or vertical writing, low contrast and complex backgrounds.
+- Long font names are checked against the PDF resources and common PostScript names are mapped to Office font families. Ambiguous prefixes are left unchanged. Fonts are not embedded. Missing fonts can change glyphs and line spacing. Review rotated or vertical writing, low contrast and complex backgrounds.
 - Very large PDF pages are scaled proportionally before rendering, with a longest edge of about 8192 pixels or less. OCR working images also have a width limit. Crop first when fine detail matters.
 - Original lettering can show through editable text if the background has not been cleaned. Solid fill can obscure texture. Review the preview before exporting.
 - This independent render used LibreOffice Impress. Check final typography in Microsoft PowerPoint on the presentation device.

@@ -52,6 +52,7 @@ def pdf_boxes(page, zoom=2.0):
                     "bold": bool(span["flags"] & 16), "italic": bool(span["flags"] & 2),
                     "text_color": [(color >> shift) & 255 for shift in (16, 8, 0)],
                     "text_color_auto": False, "style_source": "pdf",
+                    "text_alpha": span.get("alpha", 255),
                 })
     return result
 
@@ -86,6 +87,7 @@ def match_pdf_styles(boxes, spans):
             for key in ("font_family", "font_size", "bold", "italic", "text_color",
                         "text_color_auto", "style_source"):
                 box[key] = best[key]
+            box["text_alpha"] = best.get("text_alpha", 255)
 
 
 def fit_points(text, width, height, family, bold=False, italic=False):

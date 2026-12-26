@@ -285,6 +285,13 @@ class PPTExporter:
                 font.bold = bool(item.get("bold", False))
                 font.italic = bool(item.get("italic", False))
                 font.color.rgb = rgb
+                # Text opacity belongs to the run color, independently of any
+                # shape background fill. DrawingML stores 100% as 100000.
+                opacity = item.get("text_alpha")
+                if opacity is not None and 0 <= opacity < 255:
+                    ink = font._element.find(qn("a:solidFill")).find(qn("a:srgbClr"))
+                    value = str(round(opacity * 100000 / 255))
+                    ink.append(ink.makeelement(qn("a:alpha"), {"val": value}))
                 latin = font._element.find(qn("a:latin"))
                 latin.addnext(latin.makeelement(qn("a:ea"), {"typeface": family}))
 

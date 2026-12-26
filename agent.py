@@ -12,8 +12,9 @@ import tempfile
 import fitz
 from PIL import Image
 
+from image_utils import ocr_image_size
 from ppt_export import PPTExporter
-from style_match import pdf_boxes, match_pdf_styles, fit_points, infer_raster_style, native_background
+from style_match import pdf_boxes, pdf_zoom, match_pdf_styles, fit_points, infer_raster_style, native_background
 
 
 def _ocr(path, spans, engine):
@@ -23,19 +24,17 @@ def _ocr(path, spans, engine):
     if image is None:
         raise ValueError("Unreadable image")
     height, width = image.shape[:2]
-    target = max(main.OCR_MIN_IMAGE_HEIGHT, min(height, main.OCR_MAX_IMAGE_HEIGHT))
-    # Do not blow up very wide, low text strips to a multi-gigabyte raster.
-    target = min(target, max(1, int(8192 * height / max(1, width))))
+    scaled_width, target = ocr_image_size(width, height)
+    resize = (scaled_width, target) != (width, height)
     source = path
-    if target != height:
-        scaled_width = max(1, int(width * target / height))
+    if resize:
         scaled = main.cv2.resize(image, (scaled_width, target), interpolation=(
-            main.cv2.INTER_AREA if target < height else main.cv2.INTER_CUBIC))
+            main.cv2.INTER_AREA if target < height or scaled_width < width else main.cv2.INTER_CUBIC))
         source = path.with_name("scaled.png")
         if not main._imwrite_any(str(source), scaled):
             raise OSError("Unable to prepare OCR image")
     boxes = engine.recognize(str(source))
-    if target != height:
+    if resize:
         main._map_ocr_boxes(boxes, sx=width / scaled_width, sy=height / target)
     match_pdf_styles(boxes, spans)
     for box in boxes:
@@ -83,7 +82,8 @@ def _page_indices(spec, count):
 
 def _render_size(page):
     # Use the same outward rounding as get_pixmap, including fractional PDF sizes.
-    bounds = (page.rect * fitz.Matrix(2, 2)).irect
+    zoom = pdf_zoom(page)
+    bounds = (page.rect * fitz.Matrix(zoom, zoom)).irect
     return bounds.width, bounds.height
 
 
@@ -125,7 +125,8 @@ def convert(source, mode="auto", *, output=None, clean=True, include_text=False,
 
         for index, size in zip(indices, sizes):
             page = doc[index] if is_pdf else None
-            spans = pdf_boxes(page) if is_pdf else []
+            zoom = pdf_zoom(page) if is_pdf else 1
+            spans = pdf_boxes(page, zoom) if is_pdf else []
             # A genuinely empty page needs neither a model nor a temporary image.
             blank = (is_pdf and not spans and mode in {"auto", "hybrid"}
                      and not page.get_contents() and not page.first_annot and not page.first_widget)
@@ -137,9 +138,9 @@ def convert(source, mode="auto", *, output=None, clean=True, include_text=False,
             if output is not None or use_ocr:
                 if is_pdf:
                     if spans and (not use_ocr or mixed):
-                        data = native_background(page, spans)
+                        data = native_background(page, spans, zoom)
                     else:
-                        pix = page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
+                        pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
                         data = pix.tobytes("png")
                         size = (pix.width, pix.height)
                 else:
@@ -177,6 +178,8 @@ def convert(source, mode="auto", *, output=None, clean=True, include_text=False,
                 if use_ocr and clean and recognized:
                     background = "native+fill" if mixed else "fill"
                 entry["background"] = background
+            if is_pdf and zoom != 2.0:
+                entry["pdf_zoom"] = zoom
             if include_text:
                 entry["items"] = [{k: v for k, v in b.items() if k != "bbox"} for b in boxes]
             report["pages"].append(entry)

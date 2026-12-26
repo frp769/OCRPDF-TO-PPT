@@ -16,6 +16,14 @@ def _family(name):
     }.get(name.casefold(), name or "Microsoft YaHei")
 
 
+def pdf_zoom(page):
+    """Use 144 DPI by default. Limit unusually large plans before rasterization."""
+    width, height = page.rect.width, page.rect.height
+    if width <= 0 or height <= 0:
+        raise ValueError("Invalid PDF dimensions")
+    return min(2.0, 8192 / max(width, height), (36_000_000 / (width * height)) ** .5)
+
+
 def pdf_boxes(page, zoom=2.0):
     """Extract visible horizontal spans only. Leave unsupported lines to OCR."""
     import fitz

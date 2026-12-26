@@ -50,6 +50,48 @@ class StyleTests(unittest.TestCase):
         w._import_pdf_paths([str(self.pdf)])
         return w
 
+    def test_wide_pdf_uses_same_scale_in_editor_and_agent(self):
+        path = self.root / "plan.pdf"
+        with fitz.open() as pdf:
+            page = pdf.new_page(width=12000, height=250)
+            page.insert_text((11000, 100), "East", fontsize=48)
+            pdf.save(path)
+        w = self.window()
+        self.assertEqual(w._import_pdf_paths([str(path)]), 1)
+        w.btn_native.click()
+        img = w.images[-1]
+        with Image.open(img) as source, Image.open(w.inpaint_variants[img]) as clean:
+            self.assertEqual(source.size, (8192, 171))
+            self.assertEqual(clean.size, source.size)
+            self.assertEqual(clean.convert("L").getextrema(), (255, 255))
+        page = agent.convert(path, output=self.dst, include_text=True)["pages"][0]
+        self.assertAlmostEqual(page["pdf_zoom"], 8192 / 12000)
+        self.assertEqual(w.box_data[img][0]["rect"], page["items"][0]["rect"])
+        shape = Presentation(self.dst).slides[0].shapes[1]
+        self.assertAlmostEqual(shape.left / 9525, 11000 * 5000 / 12000, delta=1)
+        self.assertAlmostEqual(shape.text_frame.paragraphs[0].font.size.pt, 15, delta=.02)
+
+    def test_wide_strips_have_bounded_ocr_rasters_and_inverse_coordinates(self):
+        from image_utils import ocr_image_size
+        for w, h, size in [(800, 800, (1600, 1600)), (800, 1700, (800, 1700)),
+                           (3200, 4000, (1920, 2400)), (1, 9000, (1, 2400)),
+                           (100000, 1, (8192, 1)), (8192, 8, (8192, 8))]:
+            self.assertEqual(ocr_image_size(w, h), size)
+        path = str(self.root / "strip.png")
+        Image.new("RGB", (4096, 32), "white").save(path)
+        w = self.window()
+        w.scale_images_to_1080p([path])
+        with Image.open(w.scaled_images[path]) as scaled:
+            self.assertEqual(scaled.size, (8192, 64))
+        self.assertEqual(w._ocr_scales[path], (.5, .5))
+
+    def test_failed_pdf_import_does_not_count_as_a_slide(self):
+        w = self.window()
+        with patch.object(fitz.Page, "get_pixmap", side_effect=ValueError("failed")):
+            self.assertEqual(w._import_pdf_paths([str(self.pdf)]), 0)
+        self.assertEqual(len(w.images), 2)
+        self.assertEqual(self.dialog.warning.call_count, 2)
+
     def test_native_background_and_fractional_styles(self):
         original = self.pdf.read_bytes()
         report = agent.convert(self.pdf, output=self.dst, include_text=True)

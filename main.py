@@ -28,19 +28,14 @@ from PySide6.QtGui import (
 import cv2
 import numpy as np
 from editor import WORKSPACE_STYLE, start_page
-from style_match import fit_points, infer_raster_style, match_pdf_styles, pdf_boxes, native_background
-from image_utils import build_asset_path, imread_any, imwrite_any
+from style_match import fit_points, infer_raster_style, match_pdf_styles, pdf_boxes, pdf_zoom, native_background
+from image_utils import build_asset_path, imread_any, imwrite_any, ocr_image_size
 from persistence import atomic_write_json, load_json_with_backup
 
 logger = logging.getLogger(__name__)
 
 # ==================== 常量定义 ====================
 # 图像处理
-# OCR needs more detail than a screen preview.  Keep ordinary scans near their
-# native resolution, upscale small captures, and cap very large pages to avoid
-# excessive CPU/RAM use.
-OCR_MIN_IMAGE_HEIGHT = 1600
-OCR_MAX_IMAGE_HEIGHT = 2400
 
 # 字体大小
 FONT_SIZE_MIN = 6                   # 最小字号
@@ -4890,16 +4885,12 @@ class PPTCloneApp(QMainWindow):
                     self.scaled_images[original_path] = original_path
                     continue
 
-                if OCR_MIN_IMAGE_HEIGHT <= h <= OCR_MAX_IMAGE_HEIGHT:
+                new_w, new_h = ocr_image_size(w, h)
+                if (new_w, new_h) == (w, h):
                     self.scaled_images[original_path] = original_path
                     continue
 
-                target_h = OCR_MIN_IMAGE_HEIGHT if h < OCR_MIN_IMAGE_HEIGHT else OCR_MAX_IMAGE_HEIGHT
-                scale = target_h / max(1, h)
-                new_w = int(w * scale)
-                new_h = target_h
-
-                interpolation = cv2.INTER_CUBIC if scale > 1.0 else cv2.INTER_AREA
+                interpolation = cv2.INTER_AREA if new_w < w or new_h < h else cv2.INTER_CUBIC
                 scaled_img = cv2.resize(img, (new_w, new_h), interpolation=interpolation)
 
                 # 保存到临时目录
@@ -4973,6 +4964,9 @@ class PPTCloneApp(QMainWindow):
         for p in paths:
             try:
                 doc = fitz.open(p)
+                if doc.needs_pass:
+                    doc.close()
+                    raise ValueError(self._t("请先解除 PDF 密码保护。", "Unlock the PDF before importing."))
                 docs.append((p, doc))
                 total_pages += int(getattr(doc, "page_count", 0) or 0)
             except Exception as e:
@@ -4996,13 +4990,11 @@ class PPTCloneApp(QMainWindow):
         progress.setMinimumDuration(0)
         progress.setValue(0)
 
-        imported = 0
+        imported = processed = 0
         canceled = False
         try:
             import time
             stamp = time.time_ns()
-            # Render scale: 2x (approx 144 DPI on a 72 DPI base), good balance for OCR.
-            zoom = 2.0
             for pdf_path, doc in docs:
                 for page_index in range(int(doc.page_count or 0)):
                     if progress.wasCanceled():
@@ -5010,6 +5002,7 @@ class PPTCloneApp(QMainWindow):
                         break
                     try:
                         page = doc.load_page(page_index)
+                        zoom = pdf_zoom(page)
                         pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
                         out_path = build_asset_path(
                             self.slide_assets_dir,
@@ -5019,7 +5012,9 @@ class PPTCloneApp(QMainWindow):
                             ext=".png",
                         )
                         pix.save(out_path)
+                        del pix
                         self._add_image_item(out_path)
+                        imported += 1
                         try:
                             self.pdf_styles[out_path] = pdf_boxes(page, zoom)
                             self.pdf_sources[out_path] = (os.path.abspath(pdf_path), page_index,
@@ -5032,8 +5027,8 @@ class PPTCloneApp(QMainWindow):
                             self._t("提示", "Info"),
                             self._t(f"PDF渲染失败：{pdf_path}\n第 {page_index+1} 页\n{e}", f"PDF render failed: {pdf_path}\nPage {page_index+1}\n{e}"),
                         )
-                    imported += 1
-                    progress.setValue(imported)
+                    processed += 1
+                    progress.setValue(processed)
                 if canceled:
                     break
         finally:
@@ -5430,7 +5425,8 @@ class PPTCloneApp(QMainWindow):
                         raise ValueError(self._t("PDF 已变更，请重新导入。", "PDF changed. Import it again."))
                     if source not in docs:
                         docs[source] = stack.enter_context(fitz.open(source))
-                    data = native_background(docs[source][number], self.pdf_styles[path])
+                    page = docs[source][number]
+                    data = native_background(page, self.pdf_styles[path], pdf_zoom(page))
                     target = Path(self.slide_assets_dir) / f"native_{uuid4().hex}.png"
                     target.write_bytes(data)
                     prepared[path] = str(target)

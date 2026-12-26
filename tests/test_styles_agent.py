@@ -223,6 +223,50 @@ class StyleTests(unittest.TestCase):
         self.assertAlmostEqual(boxes[1]["font_size"], 27.75)
         self.assertNotIn("font_family", boxes[2])
 
+    def test_restore_style_keeps_text_and_is_undoable(self):
+        w = self.window()
+        w.btn_native.click()
+        title = next(i for i in w.scene.items()
+                     if isinstance(i, main.CanvasTextBox) and i.model_index == 0)
+        w.on_item_clicked(title)
+        self.assertFalse(w.restore_type.isEnabled())
+        w.txt_edit.setPlainText("Revised")
+        w.size_input.setValue(33.5)
+        w.chk_bold.click()
+        with patch.object(main.QColorDialog, "getColor", return_value=QColor(20, 60, 180)):
+            w.btn_text_color.click()
+        self.assertTrue(w.restore_type.isEnabled())
+        w.restore_type.click()
+        self.assertFalse(w.restore_type.isEnabled())
+        self.assertTrue(w._export_ppt_to_path(str(self.dst)))
+        shape = Presentation(self.dst).slides[0].shapes[1]
+        self.assertEqual(shape.text, "Revised")
+        font = shape.text_frame.paragraphs[0].font
+        self.assertEqual((font.name, font.size.pt, font.bold), ("Arial", 27.75, True))
+        self.assertEqual(tuple(font.color.rgb), (255, 255, 255))
+        w.undo()
+        box = w.box_data[w.images[0]][0]
+        self.assertEqual((box["text"], box["text_color"], box["font_size"]),
+                         ("Revised", [20, 60, 180], 33.5))
+
+    def test_preview_status_and_selection_after_deletion(self):
+        w = self.window()
+        w.btn_native.click()
+        self.assertIn("2 个文字框", w.export_status.text())
+        first, second = sorted((i for i in w.scene.items() if isinstance(i, main.CanvasTextBox)),
+                               key=lambda i: i.model_index)
+        w.on_item_clicked(first)
+        w.delete_box()
+        w.on_item_clicked(second)
+        w.set_inpaint_preview(False)
+        self.assertEqual(w.selected_box.model["text"], "World")
+        self.assertIn("1 个文字框", w.export_status.text())
+        self.assertIn("预览 原图", w.export_status.text())
+        self.assertIn("导出 去字底图", w.export_status.text())
+        w.insert_text_box()
+        self.assertFalse(w.restore_type.isEnabled())
+        self.assertIn("2 个文字框", w.export_status.text())
+
     def test_settings_backup_and_manual_color(self):
         target = self.root / "prefs.json"
         atomic_write_json(target, {"ui_lang": "zh"})

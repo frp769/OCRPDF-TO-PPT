@@ -370,6 +370,10 @@ GLOBAL_STYLE = f"""
     QWidget#RightPanel QPushButton:hover {{ background: #F8FAFC; border-color: #AAB7C4; }}
     QLineEdit, QTextEdit, QComboBox {{ background: #FFFFFF; border: 1px solid #D7DEE7; border-radius: 5px; padding: 5px; }}
     QLineEdit:focus, QTextEdit:focus, QComboBox:focus {{ border: 1px solid #E0523D; }}
+    QLabel#ExportStatus {{ color: #E2ECF7; background: transparent; padding-left: 10px; }}
+    QWidget#RightPanel QLabel#StyleSource {{ color: #34516B; background: #EEF4FA; padding: 6px; border-radius: 4px; }}
+    QWidget#RightPanel QPushButton:disabled {{ color: #737F8F; background: #F5F7FA; }}
+    QWidget#RightPanel QPushButton:focus {{ border: 1px solid #146D9F; }}
     QFrame#StatusBar {{ background-color: #1F2A44; border-top: 1px solid #162037; }}
 """
 
@@ -602,6 +606,16 @@ def quantize_text_color_basic(rgb):
         return best if best is not None else (None, None)
     except Exception:
         return (None, None)
+
+
+_SOURCE_TYPE_FIELDS = ("font_family", "font_size", "bold", "italic", "text_color",
+                       "text_color_auto", "text_color_manual", "text_color_raw",
+                       "style_source", "ink_inset")
+
+
+def _remember_source_type(box):
+    # Retain only typography, never a second copy of OCR text, polygons or images.
+    box["_source_type"] = {k: copy.deepcopy(box[k]) for k in _SOURCE_TYPE_FIELDS if k in box}
 
 
 def normalize_box_text_color_fields(box):
@@ -4574,8 +4588,10 @@ class PPTCloneApp(QMainWindow):
         
         btn_lang = QPushButton(self._t("中文", "English"))
         sb_layout.addWidget(btn_lang)
-        
-        sb_layout.addStretch()
+        self.export_status = QLabel()
+        self.export_status.setObjectName("ExportStatus")
+        self.export_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        sb_layout.addWidget(self.export_status, 1)
         
         # Bottom quick buttons: bind to the same actions/shortcuts.
         btn_help = QPushButton()
@@ -4669,6 +4685,7 @@ class PPTCloneApp(QMainWindow):
         l.addWidget(hdr)
         self.style_source = QLabel()
         self.style_source.setObjectName("StyleSource")
+        self.style_source.setTextFormat(Qt.PlainText)
         self.style_source.setWordWrap(True)
         l.addWidget(self.style_source)
         self.txt_edit = QTextEdit()
@@ -4696,9 +4713,18 @@ class PPTCloneApp(QMainWindow):
         self.size_input.valueChanged.connect(self.set_exact_size)
         font_row.addWidget(self.size_input)
         l.addLayout(font_row)
-        self.fit_button = QPushButton(self._t("按文字框自动适配字号", "Fit size to box"))
+        type_actions = QHBoxLayout()
+        self.fit_button = QPushButton(self._t("适配字号", "Fit size"))
+        self.fit_button.setToolTip(self._t("按文字框自动适配字号", "Fit size to box"))
         self.fit_button.clicked.connect(self.reset_font_size)
-        l.addWidget(self.fit_button)
+        type_actions.addWidget(self.fit_button)
+        self.restore_type = QPushButton(self._t("还原样式", "Restore style"))
+        self.restore_type.setToolTip(self._t("恢复提取时的字体、字号和颜色，保留改过的文字和位置",
+                                              "Restore the extracted font, size and color. Keep edits and position."))
+        self.restore_type.clicked.connect(self.restore_source_type)
+        self.restore_type.setEnabled(False)
+        type_actions.addWidget(self.restore_type)
+        l.addLayout(type_actions)
         self.slider_font = QSlider(Qt.Horizontal)
         self.slider_font.setRange(1, FONT_SIZE_MAX)
         self.slider_font.setValue(12)
@@ -5438,6 +5464,8 @@ class PPTCloneApp(QMainWindow):
         self.push_undo()
         for path, target in prepared.items():
             self.box_data[path] = copy.deepcopy(self.pdf_styles[path])
+            for box in self.box_data[path]:
+                _remember_source_type(box)
             self.inpaint_variants[path] = target
         self.show_inpaint_preview = True
         self._sync_inpaint_preview_toggle()
@@ -5594,6 +5622,7 @@ class PPTCloneApp(QMainWindow):
             "text_color": [0, 0, 0],
         }
         self.box_data.setdefault(self.current_img, []).append(model)
+        self._update_export_status()
 
         item = CanvasTextBox(model, "", len(self.box_data[self.current_img]) - 1, self)
         self.scene.addItem(item)
@@ -5742,6 +5771,7 @@ class PPTCloneApp(QMainWindow):
         model.setdefault("bg_color", None)
 
         self.box_data.setdefault(self.current_img, []).append(model)
+        self._update_export_status()
         item = CanvasTextBox(model, "", len(self.box_data[self.current_img]) - 1, self)
         self.scene.addItem(item)
         self.on_item_clicked(item)
@@ -5801,6 +5831,7 @@ class PPTCloneApp(QMainWindow):
                     r["_color_rect"] = list(r["rect"])
                 else:
                     r.setdefault("text_color", [0, 0, 0])
+                _remember_source_type(r)
 
         # ROI OCR：只更新选区内的文本框，保留选区外用户已调整过的框。
         merged = results
@@ -5901,6 +5932,8 @@ class PPTCloneApp(QMainWindow):
         else:
             hint = self._t("选择文字框开始编辑", "Select a text box to edit")
         self.style_source.setText(hint)
+        self.style_source.setToolTip("")
+        self.restore_type.setEnabled(False)
         self.btn_text_color.setText(self._t("文字颜色", "Text color"))
         self.text_color_preview.setStyleSheet("background: #E3E9F0; border-radius: 5px;")
 
@@ -6264,7 +6297,22 @@ class PPTCloneApp(QMainWindow):
             self.selected_box._sync_model_bg()
             self._force_canvas_redraw()
 
+    def restore_source_type(self):
+        box = self._get_selected_model()
+        source = box.get("_source_type") if box else None
+        if not source:
+            return
+        self.push_undo_current_slide()
+        for key in _SOURCE_TYPE_FIELDS:
+            box.pop(key, None)
+        box.update(copy.deepcopy(source))
+        self._apply_selected_style()
+        self.refresh_right_panel_from_selected()
+
     def _sync_size(self, box):
+        source = box.get("_source_type")
+        self.restore_type.setEnabled(bool(source) and any(
+            box.get(key) != source.get(key) for key in _SOURCE_TYPE_FIELDS))
         value = box.get("font_size") or self.fit_box(box, *box["rect"][2:])
         for control, number in ((self.slider_font, round(value)), (self.size_input, value)):
             control.blockSignals(True)
@@ -6465,7 +6513,12 @@ class PPTCloneApp(QMainWindow):
         self.txt_edit.clear()
         self.txt_edit.blockSignals(False)
 
-        # 重置右侧面板状态
+        # Rebuilding after a preview toggle restores selection by model index.
+        positions = {id(box): i for i, box in enumerate(self.box_data.get(self.current_img, ()))}
+        for item in self.scene.items():
+            if isinstance(item, CanvasTextBox) and id(item.model) in positions:
+                item.model_index = positions[id(item.model)]
+        self._update_export_status()
         self._reset_right_panel_state()
 
     def toggle_custom_bg(self, state):
@@ -7207,7 +7260,24 @@ class PPTCloneApp(QMainWindow):
         except Exception as e:
             QMessageBox.critical(self, self._t("错误", "Error"), self._t(f"预览失败: {str(e)}", f"Preview failed: {str(e)}"))
 
+    def _update_export_status(self):
+        path = self.current_img
+        if not path or not self.images:
+            self.export_status.clear()
+            self.export_status.setToolTip("")
+            return
+        count = len(self.box_data.get(path, ()))
+        original = self._t("原图", "Original")
+        cleaned = self._t("去字底图", "Cleaned")
+        preview = original if self._get_display_image_path(path) == path else cleaned
+        export = original if self._get_export_image_path(path) == path else cleaned
+        message = self._t(f"{count} 个文字框    ·    预览 {preview}    ·    导出 {export}",
+                          f"Text boxes {count}    ·    Preview {preview}    ·    Export {export}")
+        self.export_status.setText(message)
+        self.export_status.setToolTip(message)
+
     def update_status(self):
+        self._update_export_status()
         cnt = len(self.images); row = (self.list_thumb.currentRow() + 1) if cnt > 0 else 0
         self.btn_native.setEnabled(bool(self.pdf_styles) and any(self.pdf_styles.get(p) for p in self.images))
         self.list_thumb.setVisible(bool(cnt) and self._show_left_panel)

@@ -2779,10 +2779,6 @@ class CanvasTextBox(QGraphicsItemGroup):
         font.setBold(bool(self.model.get("bold", False)))
         font.setItalic(bool(self.model.get("italic", False)))
         self.txt.setFont(font)
-        height = self.box.rect().height()
-        self.txt.setX(self.model.get("ink_inset", 0) if self.model.get("align", "left") == "left" else 0)
-        self.txt.setY((height - self.txt.boundingRect().height()) / 2
-                      if self.model.get("style_source") else 0)
 
         # 文字颜色
         tc = self.model.get("text_color", [0, 0, 0])
@@ -2811,6 +2807,12 @@ class CanvasTextBox(QGraphicsItemGroup):
             self.txt.document().setDefaultTextOption(opt)
         except Exception:
             pass
+
+        # Measure after NoWrap: the initial wrapped layout can be several lines taller.
+        height = self.box.rect().height()
+        self.txt.setX(self.model.get("ink_inset", 0) if self.model.get("align", "left") == "left" else 0)
+        self.txt.setY((height - self.txt.boundingRect().height()) / 2
+                      if self.model.get("style_source") else 0)
 
         # 边框：不提供自定义边框设置，仅保留编辑时虚线轮廓
         self.refresh_clean_outline()

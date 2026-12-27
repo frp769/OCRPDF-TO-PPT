@@ -281,6 +281,37 @@ class StyleTests(unittest.TestCase):
         self.assertEqual((box["text"], box["text_color"], box["font_size"]),
                          ("Revised", [20, 60, 180], 33.5))
 
+    def test_preview_centers_large_text_on_first_layout_and_rebuild(self):
+        w = self.window()
+        w.btn_native.click()
+        box = w.box_data[w.images[0]][0]
+        # A narrow box forces wrapping until the final NoWrap option is applied.
+        rect = [60, 80, 210, 200]
+        box.update(text="72%", font_size=111, rect=rect.copy())
+        for preview in (False, True):
+            with self.subTest(preview=preview):
+                w.set_inpaint_preview(preview)
+                item = next(i for i in w.scene.items()
+                            if isinstance(i, main.CanvasTextBox) and i.model_index == 0)
+                self.assertEqual(item.txt.toPlainText(), "72%")
+                self.assertAlmostEqual(item.txt.sceneBoundingRect().center().y(), 180)
+                self.assertEqual(item.txt.document().firstBlock().layout().lineCount(), 1)
+                self.assertEqual(box["rect"], rect)
+
+    def test_preview_preserves_explicit_lines_and_manual_top_alignment(self):
+        w = self.window()
+        for source in ("estimate", None):
+            with self.subTest(source=source):
+                model = dict(rect=[40, 60, 90, 260], text="上海 2026\nAnnual sales",
+                             font_size=30, style_source=source)
+                item = main.CanvasTextBox(model, "", 0, w)
+                self.assertEqual(item.txt.document().blockCount(), 2)
+                self.assertEqual(item.txt.document().lineCount(), 2)
+                if source:
+                    self.assertAlmostEqual(item.txt.sceneBoundingRect().center().y(), 190)
+                else:
+                    self.assertEqual(item.txt.y(), 0)
+
     def test_preview_status_and_selection_after_deletion(self):
         w = self.window()
         w.btn_native.click()
